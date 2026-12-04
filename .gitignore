@@ -1,3 +1,25 @@
+# Secretos (RNF-04): van en .env, nunca al repo
+.env
+.env.*
+!.env.example
+
+# Certificados TLS (FR-035)
+*.pem
+*.key
+*.crt
+
+# Entorno virtual y Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Base de datos SQLite
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+
 # BEGIN DAW — pipeline runtime, NOT committed (managed by DAW)
 #   .daw-state.json  = which phase you are in; yours, not the repo's
 #   .daw-paused/     = paused tickets
