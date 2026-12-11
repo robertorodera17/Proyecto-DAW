@@ -33,3 +33,42 @@ Formato: decisión — quién la aprobó — fecha — bloque.
    requirements.lock` en el Block 4**, junto con el cambio a esa sección que la spec ya le asigna
    (entrar por `http://localhost:8000`, sin proxy ni túnel). La spec no prevé este agregado. —
    RODERA Roberto (usuario) — 2026-12-11 — Block 1 (se ejecuta en Block 4)
+
+## Block 2 — Tabla de movimientos y migración
+
+7. **`alembic.ini` independiente del directorio de trabajo.** `script_location = %(here)s/alembic`
+   (la spec decía `alembic`), con `prepend_sys_path = %(here)s` y `path_separator = os`, para que
+   `alembic -c <ruta>/alembic.ini` funcione desde cualquier carpeta. Sigue sin URL fija. — RODERA
+   Roberto (usuario) — 2026-12-11 — Block 2
+8. **`verificar_conexion(engine)` en `app/db.py`**, función que la spec no lista. Abre una conexión
+   al arrancar y, si falla, re-lanza el `OperationalError` con la URL sin contraseña
+   (`render_as_string(hide_password=True)`): es el mecanismo de "se propaga al arranque con la ruta
+   en el mensaje" de la spec. Efecto aceptado: importar `app.main` crea un `movimientos.db` vacío si
+   no existía (`*.db` está en `.gitignore`). — RODERA Roberto (usuario) — 2026-12-11 — Block 2
+9. **Restricciones `CHECK` e índice declarados en el modelo y, como texto literal, en la migración
+   0001.** La migración describe el esquema de su momento y no importa expresiones de
+   `app.modelos`. — RODERA Roberto (usuario) — 2026-12-11 — Block 2
+10. **`fileConfig` de `alembic/env.py` desactivable con `config.attributes["configurar_logging"]`.**
+    Los tests lo apagan (helpers `config_alembic` y `migrar`, en `tests/ayudas.py` desde la decisión 13) porque `fileConfig` reemplaza los
+    handlers del logger raíz y rompía `caplog` y el logger `app` del Block 1. — RODERA Roberto
+    (usuario) — 2026-12-11 — Block 2
+11. **Test adicional `test_crear_app_guarda_engine_y_fabrica_en_state`** (no listado en la spec): es
+    el único que ejercita `obtener_sesion`; los nombres en `app.state` son `engine` y
+    `fabrica_sesiones`. — RODERA Roberto (usuario) — 2026-12-11 — Block 2
+12. **La app no arranca con una base sin migrar** (agregado a la spec, a pedido de la revisión): al
+    arrancar se comprueba que la base esté en la revisión head de Alembic; si no, error con "La base
+    no está migrada: correr alembic upgrade head" en lugar de un 500 en el primer pedido. Se
+    agregan además tests de monto 0, de coincidencia modelo ↔ migración, de upgrade + downgrade y
+    de contraseña oculta en el mensaje, y el cierre de engines (`dispose`) al apagar la app y en los
+    tests. — RODERA Roberto (usuario) — 2026-12-11 — Block 2
+13. **Ronda corta final del Block 2** (a pedido de la revisión): el test de contraseña oculta prueba
+    directamente la función que la enmascara, con una URL armada por partes y sin ninguna URL con
+    credencial escrita en el código; mensaje propio cuando la base está en una revisión desconocida
+    para el código (ahí `alembic upgrade head` no la arregla); el control de migración lee
+    `alembic/` sin agregar entradas a `sys.path`; test del `dispose` cuando el arranque falla; las
+    funciones auxiliares de los tests pasan de `conftest.py` a `tests/ayudas.py`. — RODERA Roberto
+    (usuario) — 2026-12-11 — Block 2
+14. **`AGENTS.md` documenta en el Block 4 el caso `--reload` con la base sin migrar**: la consola de
+    uvicorn parece andar pero la app no atiende pedidos, y correr la migración no la reinicia; hay
+    que reiniciar uvicorn. Va junto con el cambio de la decisión 6. — RODERA Roberto (usuario) —
+    2026-12-11 — Block 2
