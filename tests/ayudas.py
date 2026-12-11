@@ -8,8 +8,11 @@ Importar este módulo no importa `app.main` (ver el docstring de `tests/conftest
 
 from alembic.command import upgrade as alembic_upgrade
 from alembic.config import Config as AlembicConfig
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import BASE_DIR
+from app.modelos import Movimiento
 
 BASE_URL = "http://localhost:8000"
 CLIENTE_LOCAL = ("127.0.0.1", 50000)
@@ -33,3 +36,9 @@ def migrar(database_url: str) -> None:
     ejercitan las mismas tablas y restricciones que producción.
     """
     alembic_upgrade(config_alembic(database_url), "head")
+
+
+def cantidad_filas(fabrica: sessionmaker[Session]) -> int:
+    """Cuántos movimientos hay en la base (también los dados de baja), con una sesión nueva."""
+    with fabrica() as sesion:
+        return sesion.scalar(select(func.count()).select_from(Movimiento))

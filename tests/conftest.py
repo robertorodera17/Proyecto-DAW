@@ -24,9 +24,12 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session, sessionmaker
 
 import app.config
 from app.config import Config
+from app.db import crear_engine, crear_fabrica_sesiones
 from tests.ayudas import BASE_URL, CLIENTE_LOCAL, migrar
 
 os.environ["SECRET_KEY"] = "clave-de-prueba-no-usar-en-produccion"
@@ -58,6 +61,20 @@ def config_prueba(tmp_path) -> Config:
     )
     migrar(config.database_url)
     return config
+
+
+@pytest.fixture
+def engine(config_prueba) -> Iterator[Engine]:
+    """Engine sobre la base migrada de `config_prueba`; se desecha al terminar el test."""
+    engine = crear_engine(config_prueba.database_url)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def fabrica(engine) -> sessionmaker[Session]:
+    """Fábrica de sesiones sobre `engine`, como la que `crear_app` guarda en `app.state`."""
+    return crear_fabrica_sesiones(engine)
 
 
 @pytest.fixture

@@ -32,7 +32,7 @@ from app.db import (
     verificar_migracion,
 )
 from app.modelos import Movimiento
-from tests.ayudas import BASE_URL, CLIENTE_LOCAL, config_alembic
+from tests.ayudas import BASE_URL, CLIENTE_LOCAL, cantidad_filas, config_alembic
 
 COLUMNAS = {
     "id",
@@ -45,18 +45,6 @@ COLUMNAS = {
     "creado_en",
 }
 RESTRICCIONES = {"ck_movimientos_tipo", "ck_movimientos_signo", "ck_movimientos_clasificacion"}
-
-
-@pytest.fixture
-def engine(config_prueba):
-    engine = crear_engine(config_prueba.database_url)
-    yield engine
-    engine.dispose()
-
-
-@pytest.fixture
-def fabrica(engine):
-    return crear_fabrica_sesiones(engine)
 
 
 def _movimiento(**campos) -> Movimiento:
@@ -73,11 +61,6 @@ def _movimiento(**campos) -> Movimiento:
     return Movimiento(**datos)
 
 
-def _cantidad_filas(fabrica) -> int:
-    with fabrica() as sesion:
-        return sesion.scalar(select(func.count()).select_from(Movimiento))
-
-
 def _insertar_rechazado(fabrica, movimiento: Movimiento) -> IntegrityError:
     """Intenta guardar `movimiento`; devuelve el `IntegrityError` y verifica que no quedó nada."""
     with fabrica() as sesion:
@@ -85,7 +68,7 @@ def _insertar_rechazado(fabrica, movimiento: Movimiento) -> IntegrityError:
         with pytest.raises(IntegrityError) as error:
             sesion.commit()
         sesion.rollback()
-    assert _cantidad_filas(fabrica) == 0
+    assert cantidad_filas(fabrica) == 0
     return error.value
 
 
@@ -143,7 +126,7 @@ def test_monto_cero_aceptado(fabrica, tipo, clasificacion):
         sesion.add(_movimiento(tipo=tipo, monto=0, clasificacion=clasificacion))
         sesion.commit()
 
-    assert _cantidad_filas(fabrica) == 1
+    assert cantidad_filas(fabrica) == 1
 
 
 def _normalizar_ddl(sql: str) -> str:

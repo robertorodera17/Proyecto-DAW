@@ -72,3 +72,45 @@ Formato: decisión — quién la aprobó — fecha — bloque.
     uvicorn parece andar pero la app no atiende pedidos, y correr la migración no la reinicia; hay
     que reiniciar uvicorn. Va junto con el cambio de la decisión 6. — RODERA Roberto (usuario) —
     2026-12-11 — Block 2
+15. **`MovimientoValido`** (la spec lo nombra sin definirlo) es un dataclass congelado con el monto
+    sin signo, tal como lo escribió el operador; el signo se aplica recién en `registrar_alta`. —
+    RODERA Roberto (usuario) — 2026-12-11 — Block 3
+16. **"Solo espacios" cuenta como campo faltante en los 5 campos** (la spec lo dice solo para la
+    descripción): da "Este campo es obligatorio". Los valores no vacíos no se recortan (`"Ingreso "`
+    es "Tipo inválido"; la descripción se guarda tal como se escribió). — RODERA Roberto (usuario) —
+    2026-12-11 — Block 3
+17. **La obligatoriedad de la clasificación se controla siempre; su pertenencia al tipo, solo si el
+    tipo es válido**: tipo inválido + clasificación vacía dan 2 errores. — RODERA Roberto (usuario)
+    — 2026-12-11 — Block 3
+18. **Monto con más de 19 dígitos significativos → "El monto es demasiado grande" sin pasar por
+    `int()`**: Python 3.12 lanza `ValueError` con más de 4300 dígitos, que terminaría en un 500. Se
+    agrega el caso `5000-digitos` a `test_monto_desborde_rechazado`. Los ceros a la izquierda se
+    aceptan; el monto se valida con `re.fullmatch` (rechaza `"5\n"`). — RODERA Roberto (usuario) —
+    2026-12-11 — Block 3
+19. **`creado_en` se guarda en hora de Argentina sin zona** (`fechas.ahora().replace(tzinfo=None)`),
+    consistente con la columna `DateTime` sin zona de la migración 0001. `eliminado` no se asigna y
+    toma el DEFAULT 0 de la base. — RODERA Roberto (usuario) — 2026-12-11 — Block 3
+20. **Los errores de base al hacer `commit` en `registrar_alta` se propagan sin capturar** (la spec no
+    pide manejarlos; la sesión hace rollback al cerrarse). El Block 4 lee los atributos del
+    movimiento dentro de la sesión de la ruta. — RODERA Roberto (usuario) — 2026-12-11 — Block 3
+21. **Ronda de corrección del Block 3** (a pedido de la revisión): `app/modelos.py` (Block 2) arma
+    los CHECK de tipo y clasificación desde `app.dominio`, sin cambiar el SQL, para que el test
+    modelo ↔ migración ate también el dominio; la regla del signo pasa al dominio
+    (`INGRESO`/`EGRESO` y una función pura); tests nuevos de pares válidos, conjuntos exactos,
+    montos en el límite, fechas mal escritas, clasificación cruzada en los dos sentidos, descripción
+    sin recortar, todos los campos inválidos y solo espacios en cada campo; los fixtures `engine` y
+    `fabrica` pasan a `conftest.py` y `_cantidad_filas` a `tests/ayudas.py`. — RODERA Roberto
+    (usuario) — 2026-12-11 — Block 3
+22. **Supuestos de la ronda 2 del Block 3**: (a) el test de todos los campos inválidos tiene dos
+    casos, porque con tipo inválido no se evalúa la pertenencia de la clasificación (decisión 17):
+    `los-cinco-campos` (5 errores) y `clasificacion-de-otro-tipo` (Ingreso + SUELDOS con otros 3
+    campos inválidos, 4 errores); (b) `monto_con_signo` lanza `ValueError` con un tipo que no es
+    Ingreso ni Egreso (no puede llegar desde el servicio, que valida el tipo antes); (c) el helper
+    pasa a llamarse `cantidad_filas`, público, en `tests/ayudas.py`, lo que cambia el nombre en 2
+    llamadas de `tests/test_migracion.py` sin cambiar ningún test. — RODERA Roberto (usuario) —
+    2026-12-11 — Block 3
+23. **Ronda corta final del Block 3** (a pedido de la revisión): tests de fecha con el año en
+    dígitos de ancho completo, de tipo con espacios o con otras mayúsculas (`"Ingreso "`,
+    `" Egreso"`, `"ingreso"`, `"EGRESO"`) → "Tipo inválido" y de monto `"5\n"` rechazado;
+    imports ordenados en `app/modelos.py`; constante para "Tipo inválido" en los tests. —
+    RODERA Roberto (usuario) — 2026-12-11 — Block 3
