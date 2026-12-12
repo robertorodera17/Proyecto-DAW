@@ -1,0 +1,15 @@
+{# Selector de clasificación: las del tipo elegido (FR-02). HTMX lo reemplaza entero (outerHTML)
+   cuando cambia el tipo. Con un tipo válido, la primera opción es "Elegí la clasificación"
+   (deshabilitada: el navegador no la envía), marcada salvo que la elegida sea una del tipo, que
+   entonces queda marcada ella: nunca se preselecciona una clasificación que el operador no eligió.
+   Sin tipo válido, solo una opción deshabilitada. #}
+<select id="clasificacion" name="clasificacion">
+  {%- if clasificaciones %}
+  <option value="" disabled{% if clasificacion_elegida not in clasificaciones %} selected{% endif %}>Elegí la clasificación</option>
+  {%- for clasificacion in clasificaciones %}
+  <option value="{{ clasificacion }}"{% if clasificacion == clasificacion_elegida %} selected{% endif %}>{{ clasificacion }}</option>
+  {%- endfor %}
+  {%- else %}
+  <option value="" disabled selected>Elegí primero el tipo</option>
+  {%- endif %}
+</select>
