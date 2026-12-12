@@ -19,12 +19,12 @@ de la empresa. A las 17 h envía por mail a los socios los movimientos del día.
   ** Cómo correr **
    ```bash
      uv venv .venv --python 3.12 && source .venv/bin/activate
-     uv pip install -r requirements.txt     # el .venv de uv no trae pip: `pip install` no funciona
+     uv pip sync requirements.lock          # el .venv de uv no trae pip: `pip install` no funciona
      [ -f .env ] || cp .env.example .env    # y completar SECRET_KEY (ver abajo)
      alembic upgrade head
      python -m app.operadores alta RO "Nombre" mail@empresa.com
      python -m app.socios alta "Nombre" mail@empresa.com
-     uvicorn app.main:app --reload --host 0.0.0.0   # http://127.0.0.1:8000
+     uvicorn app.main:app --reload --host 0.0.0.0   # http://localhost:8000
      pytest
      ```
 
@@ -35,6 +35,18 @@ de la empresa. A las 17 h envía por mail a los socios los movimientos del día.
     - Los socios también se dan de alta solo por consola (`python -m app.socios alta "Nombre" mail`). No tienen
       login: solo reciben el mail diario. No se admiten dos socios con el mismo mail.
     - `--host 0.0.0.0` hace falta en WSL: sin él, el navegador de Windows no llega a la app.
+    - Instalar siempre con `uv pip sync requirements.lock` (dependencias directas y transitivas fijadas).
+      `requirements.txt` no se instala: es la fuente desde la que se regenera el lock.
+    - Desde Windows entrar por `http://localhost:8000`. Por `http://<IP de la VM de WSL>:8000` la app
+      responde 403 (el pedido llega desde la IP del gateway de Windows, no como loopback): mientras no
+      haya login solo atiende pedidos de la propia máquina (127.0.0.1 / ::1).
+    - No poner un proxy inverso ni un túnel (nginx, ngrok, `ssh -R`, `netsh interface portproxy` de Windows…)
+      delante de la app mientras no existan HTTPS y login (R-04): todo pedido llegaría como 127.0.0.1 y
+      el filtro de loopback dejaría pasar a cualquiera.
+    - La app no arranca con la base sin migrar ("La base no está migrada: correr alembic upgrade head").
+      Con `--reload` eso no se nota: la consola de uvicorn sigue viva y parece andar, pero la app no
+      atiende pedidos, y correr `alembic upgrade head` después no la reinicia (`--reload` solo mira
+      archivos `.py`). Hay que cortar uvicorn (Ctrl+C) y volver a arrancarlo.
     - Desde otra PC de la red la app solo responde por HTTPS (FR-035); por HTTP devuelve 403. Para usarla
       en la red, poner `TLS_CERT` y `TLS_KEY` en `.env` y arrancar con
       `uvicorn app.main:app --host 0.0.0.0 --ssl-certfile "$TLS_CERT" --ssl-keyfile "$TLS_KEY"`.

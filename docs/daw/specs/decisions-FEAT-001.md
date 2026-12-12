@@ -114,3 +114,46 @@ Formato: decisión — quién la aprobó — fecha — bloque.
     `" Egreso"`, `"ingreso"`, `"EGRESO"`) → "Tipo inválido" y de monto `"5\n"` rechazado;
     imports ordenados en `app/modelos.py`; constante para "Tipo inválido" en los tests. —
     RODERA Roberto (usuario) — 2026-12-11 — Block 3
+24. **El selector de tipo tiene una primera opción deshabilitada "Elegí el tipo"** (`value=""`).
+    Sin ella el formulario arranca con Ingreso elegido, el selector de clasificación queda en
+    "Elegí primero el tipo" y elegir Ingreso no dispara la recarga; además un tipo preseleccionado
+    arriesga un signo equivocado. Lo que el operador puede elegir y enviar sigue siendo exactamente
+    Ingreso y Egreso (AC-03 en sustancia), pero se aparta de la letra de la spec y del test
+    `test_formulario_ofrece_tipos_exactos`, que compara las opciones elegibles. — RODERA Roberto
+    (usuario) — 2026-12-12 — Block 4
+25. **`post_alta(cliente, **campos)` vive en `tests/ayudas.py`** y no en `tests/conftest.py` como
+    dice la spec, por la decisión 13. — RODERA Roberto (usuario) — 2026-12-12 — Block 4
+26. **Tests adicionales del Block 4** (no listados en la spec): `test_raiz_redirige_al_formulario`,
+    `test_alta_exitosa_queda_registrada` y
+    `test_formulario_carga_htmx_y_pide_clasificaciones_al_cambiar_tipo`. Los dos tests de 403 de la
+    spec llevan además un control positivo (el mismo pedido desde loopback o con `Origin` correcto
+    sí funciona), porque en su versión literal pasaban con la ruta inexistente. — RODERA Roberto
+    (usuario) — 2026-12-12 — Block 4
+27. **Detalles de diseño del Block 4**: `Jinja2Templates` se guarda en `app.state.plantillas`; el
+    alta se registra como `Alta de movimiento id=N desde IP`, sin descripción ni monto; el fragmento
+    de clasificaciones sin `tipo` o con `tipo` vacío responde 200 con la opción deshabilitada; los
+    campos no llevan `required` en el HTML (la validación es del servidor). — RODERA Roberto
+    (usuario) — 2026-12-12 — Block 4
+28. **Las líneas previas de `AGENTS.md` que hoy no se cumplen quedan como están y anotadas como
+    pendientes**: el uso desde otra PC por HTTPS con `--ssl-certfile` (hoy todo pedido remoto
+    recibe 403: ticket de HTTPS, FR-035), `python -m app.operadores` y `python -m app.socios`
+    (ticket de altas por consola) y "`SECRET_KEY` firma la cookie de sesión" (ticket de login). —
+    RODERA Roberto (usuario) — 2026-12-12 — Block 4
+29. **Ronda de corrección del Block 4** (a pedido de la revisión): los errores de validación propios
+    de FastAPI (p. ej. un campo enviado como archivo) responden 422 con un cuerpo fijo, sin
+    detalles internos; el selector de clasificación tiene una primera opción deshabilitada "Elegí la
+    clasificación", seleccionada cuando no hay una clasificación del tipo elegida (se aparta de la
+    letra de `test_selector_clasificaciones_por_tipo`, que compara las opciones elegibles); tests
+    nuevos de alta sin tipo ni clasificación, escape en monto y fecha, `hx-swap`, opción "Elegí el
+    tipo", log sin datos del movimiento, `inputmode`, placeholder de fecha y error junto al tipo.
+    El manejador (`datos_invalidos`) vive en `app/seguridad.py` (Block 1), junto a `error_interno`, y
+    responde texto plano "Datos inválidos": el `POST /movimientos` puede dar ese 422 `text/plain`
+    además del 422 `text/html` con el formulario. — RODERA Roberto (usuario) — 2026-12-12 — Block 4
+30. **Ronda corta final del Block 4** (a pedido de la revisión): el 422 "Datos inválidos" queda
+    registrado en la consola con método, ruta e IP, como los 403, sin nada de lo enviado; test de un
+    alta a la que le faltan descripción, monto y fecha en el pedido (422 con el formulario). —
+    RODERA Roberto (usuario) — 2026-12-12 — Block 4
+31. **El 404, el 405 y el 400 por un envío multipart sin boundary siguen con la respuesta JSON
+    estándar de Starlette** (`{"detail": ...}`): no traen detalles internos, llevan las cabeceras de
+    seguridad y no contradicen la spec ni R-11; cambiarlos agrandaría el ticket. — RODERA Roberto
+    (usuario) — 2026-12-12 — Block 4

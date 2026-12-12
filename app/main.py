@@ -2,24 +2,36 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
 
 from app.config import Config, cargar_config
 from app.db import crear_engine, crear_fabrica_sesiones, verificar_conexion, verificar_migracion
 from app.registro import configurar_registro
+from app.rutas_movimientos import URL_FORMULARIO
+from app.rutas_movimientos import router as rutas_movimientos
 from app.seguridad import (
     HOSTS_PERMITIDOS,
     CabecerasSeguridad,
     FiltroLoopback,
     HostPermitido,
     VerificarOrigen,
+    datos_invalidos,
     error_interno,
 )
 
 # Rutas que no exigirán sesión. Reservada para el login (RF-21): hoy no hay sesión ni rutas
 # públicas. Estar acá NUNCA exime del filtro de loopback ni de las demás capas de `app.seguridad`.
 RUTAS_PUBLICAS: frozenset[str] = frozenset()
+
+CARPETA_APP = Path(__file__).resolve().parent
+CARPETA_PLANTILLAS = CARPETA_APP / "templates"
+CARPETA_ESTATICOS = CARPETA_APP / "static"
 
 
 @asynccontextmanager
@@ -65,8 +77,23 @@ def crear_app(config: Config | None = None, iniciar_programador: bool = True) ->
     app.state.engine = engine
     app.state.fabrica_sesiones = crear_fabrica_sesiones(engine)
 
+    # Plantillas con autoescape (el valor por defecto de Starlette): nunca `|safe` sobre datos del
+    # usuario (R-06). Las rutas las toman de acá.
+    app.state.plantillas = Jinja2Templates(directory=CARPETA_PLANTILLAS)
+    app.include_router(rutas_movimientos)
+    # `/static` también pasa por todos los middlewares: desde otra máquina, 403 (FR-05).
+    app.mount("/static", StaticFiles(directory=CARPETA_ESTATICOS), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def raiz() -> RedirectResponse:
+        """La raíz lleva al formulario de alta (la única pantalla por ahora)."""
+        return RedirectResponse(URL_FORMULARIO, status_code=303)
+
     # Error no previsto -> 500 "Error interno", sin traza ni detalles y con anti-framing (R-11).
     app.add_exception_handler(Exception, error_interno)
+    # Validación propia de FastAPI (p. ej. un campo que llega como archivo) -> 422 "Datos
+    # inválidos", en vez de su JSON con los detalles del pedido (R-11).
+    app.add_exception_handler(RequestValidationError, datos_invalidos)
 
     # add_middleware apila hacia afuera: el último agregado es el más externo.
     # Orden efectivo: FiltroLoopback -> HostPermitido (TrustedHost) -> VerificarOrigen

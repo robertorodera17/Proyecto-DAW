@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{# Formulario de alta (FR-01). POST HTML común: 303 si se guardó, 422 con los errores si no.
+   Todo lo escrito por el operador se muestra con autoescape: nunca `|safe` (R-06). #}
+
+{% macro error(campo) -%}
+  {% if errores[campo] %}<p class="error" id="error-{{ campo }}">{{ errores[campo] }}</p>{% endif %}
+{%- endmacro %}
+
+{% block titulo %}Alta de movimiento{% endblock %}
+
+{% block contenido %}
+<h1>Alta de movimiento</h1>
+
+{% if guardado %}
+<p class="aviso" role="status">Movimiento guardado</p>
+{% endif %}
+
+<form method="post" action="/movimientos">
+  <div class="campo">
+    <label for="descripcion">Descripción</label>
+    <input type="text" id="descripcion" name="descripcion" value="{{ valores.descripcion }}">
+    {{ error("descripcion") }}
+  </div>
+
+  <div class="campo">
+    <label for="tipo">Tipo</label>
+    <select id="tipo" name="tipo"
+            hx-get="/movimientos/clasificaciones" hx-target="#clasificacion"
+            hx-swap="outerHTML" hx-trigger="change">
+      <option value="" disabled{% if valores.tipo not in tipos %} selected{% endif %}>Elegí el tipo</option>
+      {%- for tipo in tipos %}
+      <option value="{{ tipo }}"{% if tipo == valores.tipo %} selected{% endif %}>{{ tipo }}</option>
+      {%- endfor %}
+    </select>
+    {{ error("tipo") }}
+  </div>
+
+  <div class="campo">
+    <label for="monto">Monto</label>
+    <input type="text" id="monto" name="monto" inputmode="numeric" value="{{ valores.monto }}">
+    {{ error("monto") }}
+  </div>
+
+  <div class="campo">
+    <label for="clasificacion">Clasificación</label>
+    {% include "movimientos/_clasificaciones.html" %}
+    {{ error("clasificacion") }}
+  </div>
+
+  <div class="campo">
+    <label for="fecha">Fecha</label>
+    <input type="text" id="fecha" name="fecha" placeholder="dd/mm/aaaa" value="{{ valores.fecha }}">
+    {{ error("fecha") }}
+  </div>
+
+  <button type="submit">Guardar</button>
+</form>
+{% endblock %}

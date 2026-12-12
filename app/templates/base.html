@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block titulo %}Movimientos{% endblock %}</title>
+  {# HTMX 2.0.4 servido desde la app, verificado contra el SRI publicado (R-10). #}
+  <script src="/static/htmx-2.0.4.min.js"></script>
+  <style>
+    body { font-family: sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+    .campo { margin-bottom: 1rem; }
+    .campo label { display: block; font-weight: bold; margin-bottom: .25rem; }
+    .error { color: #b00020; margin: .25rem 0 0; }
+    .aviso { background: #e6f4ea; border: 1px solid #1e8e3e; padding: .5rem 1rem; }
+  </style>
+</head>
+<body>
+  {% block contenido %}{% endblock %}
+</body>
+</html>

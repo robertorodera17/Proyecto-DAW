@@ -6,7 +6,8 @@ Middlewares ASGI puros. Orden en `app.main.crear_app`, de afuera hacia adentro:
     -> CabecerasSeguridad -> rutas
 
 `HostPermitido` es un `TrustedHostMiddleware` que entiende `[::1]` con puerto. Los errores no
-manejados los responde `error_interno` (500 sin detalles, R-11).
+manejados los responde `error_interno` (500 sin detalles, R-11), y los de validación propios de
+FastAPI, `datos_invalidos` (422 sin detalles, R-11).
 
 Mientras la app no tenga login, solo atiende a la propia máquina. PROHIBIDO:
 - agregar a una lista blanca la IP del gateway de Windows (ej. 172.21.160.1) o rangos privados
@@ -41,6 +42,7 @@ MENSAJE_SOLO_LOOPBACK = "Acceso permitido solo desde esta máquina"
 MENSAJE_ORIGEN_NO_PERMITIDO = "Origen no permitido"
 MENSAJE_HOST_INVALIDO = "Invalid host header"
 MENSAJE_ERROR_INTERNO = "Error interno"
+MENSAJE_DATOS_INVALIDOS = "Datos inválidos"
 
 METODOS_QUE_ESCRIBEN = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -235,3 +237,27 @@ async def error_interno(request: Request, exc: Exception) -> PlainTextResponse:
     uvicorn (Starlette vuelve a lanzar la excepción después de responder), nunca al navegador.
     """
     return PlainTextResponse(MENSAJE_ERROR_INTERNO, status_code=500, headers=CABECERAS_SEGURIDAD)
+
+
+async def datos_invalidos(request: Request, exc: Exception) -> PlainTextResponse:
+    """Manejador de `RequestValidationError`: 422 con cuerpo fijo, sin detalles (R-11).
+
+    Reemplaza el 422 en JSON de FastAPI, que devuelve el detalle de cada campo (incluido el
+    contenido de un archivo subido donde se esperaba texto). Las rutas reciben todo como
+    `str = Form("")` y validan por su cuenta, así que esto solo lo alcanza un pedido que no armó el
+    formulario. Corre dentro de `CabecerasSeguridad` (lo invoca el `ExceptionMiddleware` de las
+    rutas), pero lleva igual las cabeceras anti-framing por su cuenta, como `error_interno`, para
+    no depender del orden de los middlewares.
+
+    Queda registrado como los 403: método, ruta e IP. Nunca `exc.errors()`, `exc.body` ni nada de
+    lo enviado (pueden traer el contenido de un archivo subido).
+    """
+    logger.warning(
+        "Pedido rechazado (datos inválidos): %s %r desde %r",
+        request.scope.get("method"),
+        request.scope.get("path", ""),
+        _ip_para_registro(request.scope.get("client")),
+    )
+    return PlainTextResponse(
+        MENSAJE_DATOS_INVALIDOS, status_code=422, headers=CABECERAS_SEGURIDAD
+    )

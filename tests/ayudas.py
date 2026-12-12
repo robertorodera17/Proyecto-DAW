@@ -8,6 +8,8 @@ Importar este módulo no importa `app.main` (ver el docstring de `tests/conftest
 
 from alembic.command import upgrade as alembic_upgrade
 from alembic.config import Config as AlembicConfig
+from fastapi.testclient import TestClient
+from httpx import Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -36,6 +38,17 @@ def migrar(database_url: str) -> None:
     ejercitan las mismas tablas y restricciones que producción.
     """
     alembic_upgrade(config_alembic(database_url), "head")
+
+
+def post_alta(cliente: TestClient, **campos: str) -> Response:
+    """POST del formulario de alta (`/movimientos`) desde el propio origen, como el navegador.
+
+    Envía exactamente los campos recibidos (los que falten no viajan) con `Origin:
+    http://localhost:8000`, y NO sigue el 303: el test ve la redirección tal cual.
+    """
+    return cliente.post(
+        "/movimientos", data=campos, headers={"Origin": BASE_URL}, follow_redirects=False
+    )
 
 
 def cantidad_filas(fabrica: sessionmaker[Session]) -> int:
