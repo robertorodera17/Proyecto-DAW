@@ -15,9 +15,36 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import BASE_DIR
 from app.modelos import Movimiento
+from app.seguridad import CABECERAS_SEGURIDAD
 
 BASE_URL = "http://localhost:8000"
 CLIENTE_LOCAL = ("127.0.0.1", 50000)
+
+# El htmx que sirve la app como archivo estático (R-10).
+RUTA_HTMX = "/static/htmx-2.0.4.min.js"
+
+# Un alta válida: AC-01 (AC-68 de PRD-002).
+ALTA_AC68 = {
+    "descripcion": "Sueldo marzo",
+    "tipo": "Egreso",
+    "monto": "1000",
+    "clasificacion": "SUELDOS",
+    "fecha": "20/10/2026",
+}
+
+
+def assert_cabeceras_seguridad(respuesta: Response, caso: str = "") -> None:
+    """La respuesta lleva las cabeceras anti-framing y anti-sniffing (R-12).
+
+    Compara contra valores escritos acá (`DENY`, `frame-ancestors 'none'`, `nosniff`), que no
+    dependen de la app: si alguien afloja `CABECERAS_SEGURIDAD`, esto falla. Y además exige que
+    cada cabecera de `CABECERAS_SEGURIDAD` llegue tal cual, sin que una ruta la pise.
+    """
+    assert respuesta.headers.get("X-Frame-Options") == "DENY", caso
+    assert "frame-ancestors 'none'" in respuesta.headers.get("Content-Security-Policy", ""), caso
+    assert respuesta.headers.get("X-Content-Type-Options") == "nosniff", caso
+    for nombre, valor in CABECERAS_SEGURIDAD.items():
+        assert respuesta.headers.get(nombre) == valor, f"{caso}: {nombre}"
 
 
 def config_alembic(database_url: str) -> AlembicConfig:

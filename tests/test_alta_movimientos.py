@@ -15,8 +15,15 @@ from sqlalchemy import select
 
 from app.config import BASE_DIR
 from app.modelos import Movimiento
-from app.seguridad import CABECERAS_SEGURIDAD
-from tests.ayudas import BASE_URL, CLIENTE_LOCAL, cantidad_filas, post_alta
+from tests.ayudas import (
+    ALTA_AC68,
+    BASE_URL,
+    CLIENTE_LOCAL,
+    RUTA_HTMX,
+    assert_cabeceras_seguridad,
+    cantidad_filas,
+    post_alta,
+)
 
 # SHA-256 de `app/static/htmx-2.0.4.min.js` (R-10). El archivo se descargó de
 # https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js y su SHA-384 coincide con el SRI que publica la
@@ -25,7 +32,6 @@ from tests.ayudas import BASE_URL, CLIENTE_LOCAL, cantidad_filas, post_alta
 # alguien cambió el archivo: volver a descargarlo y verificarlo, nunca actualizar la constante a
 # ciegas.
 HTMX_SHA256 = "e209dda5c8235479f3166defc7750e1dbcd5a5c1808b7792fc2e6733768fb447"
-RUTA_HTMX = "/static/htmx-2.0.4.min.js"
 
 IP_REMOTA = "192.168.1.20"
 MENSAJE_GUARDADO = "Movimiento guardado"
@@ -37,14 +43,7 @@ ERROR_OBLIGATORIO = "Este campo es obligatorio"
 CLASIFICACIONES_EGRESO = ["SUELDOS", "IMPUESTOS-TASAS", "VIATICOS", "PAGO-PROVEEDORES", "TURISMO"]
 CLASIFICACIONES_INGRESO = ["SERVICIOS-PRESTADOS", "ALQUILERES", "FINANCIEROS"]
 
-# AC-01 (AC-68 de PRD-002).
-ALTA_AC68 = {
-    "descripcion": "Sueldo marzo",
-    "tipo": "Egreso",
-    "monto": "1000",
-    "clasificacion": "SUELDOS",
-    "fecha": "20/10/2026",
-}
+# AC-01 (AC-68 de PRD-002) es `ALTA_AC68`, en `tests/ayudas.py`.
 # AC-02.
 ALTA_INGRESO = {
     "descripcion": "Alquiler local",
@@ -369,8 +368,7 @@ def test_campo_enviado_como_archivo_422_sin_detalles(cliente, fabrica):
     assert respuesta.text == "Datos inválidos"
     for detalle in ("filename", "_file", "detail", "a.txt", "UploadFile", "hola"):
         assert detalle not in respuesta.text, detalle
-    for nombre, valor in CABECERAS_SEGURIDAD.items():
-        assert respuesta.headers.get(nombre) == valor, nombre
+    assert_cabeceras_seguridad(respuesta, "422 por archivo")
     assert cantidad_filas(fabrica) == 0
 
 

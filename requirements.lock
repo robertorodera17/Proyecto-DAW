@@ -2,10 +2,13 @@
 #    uv pip compile requirements.txt -o requirements.lock --python-version 3.12 --python-platform x86_64-unknown-linux-gnu
 alembic==1.20.1
     # via -r requirements.txt
+annotated-doc==0.0.7
+    # via fastapi
 annotated-types==0.8.0
     # via pydantic
 anyio==4.16.0
     # via
+    #   fastapi
     #   httpx
     #   starlette
     #   watchfiles
@@ -15,7 +18,7 @@ certifi==2026.11.20
     #   httpx
 click==8.5.1
     # via uvicorn
-fastapi==0.115.14
+fastapi==0.168.0
     # via -r requirements.txt
 h11==0.16.0
     # via
@@ -41,6 +44,8 @@ markupsafe==3.0.4
     # via
     #   jinja2
     #   mako
+opentelemetry-api==1.46.1
+    # via fastapi
 packaging==26.4
     # via pytest
 pluggy==1.7.0
@@ -65,7 +70,7 @@ sqlalchemy==2.1.10
     # via
     #   -r requirements.txt
     #   alembic
-starlette==0.46.2
+starlette==1.10.0
     # via
     #   -r requirements.txt
     #   fastapi
@@ -74,12 +79,16 @@ typing-extensions==4.16.0
     #   alembic
     #   anyio
     #   fastapi
+    #   opentelemetry-api
     #   pydantic
     #   pydantic-core
     #   sqlalchemy
+    #   starlette
     #   typing-inspection
 typing-inspection==0.4.5
-    # via pydantic
+    # via
+    #   fastapi
+    #   pydantic
 tzdata==2026.6
     # via -r requirements.txt
 uvicorn==0.56.0

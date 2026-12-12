@@ -5,9 +5,10 @@ Middlewares ASGI puros. Orden en `app.main.crear_app`, de afuera hacia adentro:
     FiltroLoopback -> HostPermitido(HOSTS_PERMITIDOS) -> VerificarOrigen
     -> CabecerasSeguridad -> rutas
 
-`HostPermitido` es un `TrustedHostMiddleware` que entiende `[::1]` con puerto. Los errores no
-manejados los responde `error_interno` (500 sin detalles, R-11), y los de validación propios de
-FastAPI, `datos_invalidos` (422 sin detalles, R-11).
+`HostPermitido` es un `TrustedHostMiddleware` que valida la cabecera `Host` completa (host
+permitido y, si hay puerto, solo dígitos, de 1 a 65535) y responde su 400 con las cabeceras
+anti-framing. Los errores no manejados los responde `error_interno` (500 sin detalles, R-11), y
+los de validación propios de FastAPI, `datos_invalidos` (422 sin detalles, R-11).
 
 Mientras la app no tenga login, solo atiende a la propia máquina. PROHIBIDO:
 - agregar a una lista blanca la IP del gateway de Windows (ej. 172.21.160.1) o rangos privados
@@ -18,6 +19,7 @@ Mientras la app no tenga login, solo atiende a la propia máquina. PROHIBIDO:
 
 import ipaddress
 import logging
+import re
 from collections.abc import Sequence
 
 from starlette.datastructures import Headers, MutableHeaders
@@ -45,6 +47,13 @@ MENSAJE_ERROR_INTERNO = "Error interno"
 MENSAJE_DATOS_INVALIDOS = "Datos inválidos"
 
 METODOS_QUE_ESCRIBEN = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+# `:puerto` al final de una cabecera `Host`: solo dígitos ASCII (`\d` aceptaría dígitos de otros
+# alfabetos, y `str.isdigit()` hasta un `²`), en forma decimal canónica (sin ceros a la izquierda)
+# y de 1 a 5 cifras. El tope de 65535 lo controla `host_sin_puerto`; con 5 cifras como máximo, el
+# `int()` nunca recibe un número enorme.
+_SUFIJO_PUERTO = re.compile(r":([1-9][0-9]{0,4})")
+PUERTO_MAXIMO = 65535
 
 
 def _rechazo(mensaje: str) -> PlainTextResponse:
@@ -113,30 +122,50 @@ class FiltroLoopback:
 
 
 def host_sin_puerto(valor: str) -> str:
-    """El host de una cabecera `Host`, sin el puerto, respetando los corchetes de IPv6.
+    """El host de una cabecera `Host` bien formada, sin el puerto; `""` si está mal formada.
 
-    `[::1]:8000` y `[::1]` -> `[::1]`; `localhost:8000` -> `localhost`. Un literal IPv6 mal
-    formado (sin `]`, o con algo que no sea `:puerto` después) devuelve `""`, que no es un host
-    permitido.
+    Bien formada es `host` o `host:puerto`, con el puerto en dígitos ASCII, entre 1 y 65535 y sin
+    ceros a la izquierda; un literal IPv6 va entre corchetes. `[::1]:8000` y `[::1]` -> `[::1]`;
+    `localhost:8000` -> `localhost`; `localhost:1` y `localhost:65535` -> `localhost`. Cualquier
+    otra cosa devuelve `""`, que no es un host permitido: `localhost:abc`, `localhost:`,
+    `localhost:8²`, `localhost:0`, `localhost:65536`, `localhost:08000`, `localhost:8000:1`,
+    `localhost:8765/abc?x=`, `[::1]x`, un `[` sin `]`. El host se devuelve tal cual (sin recortar
+    espacios ni pasar a minúsculas): la comparación con la lista es exacta, así que `LOCALHOST`
+    no es `localhost`.
     """
     if valor.startswith("["):
         fin = valor.find("]")
         if fin == -1:
             return ""
-        resto = valor[fin + 1 :]
-        if resto and not resto.startswith(":"):
+        host, resto = valor[: fin + 1], valor[fin + 1 :]
+    else:
+        host, separador, puerto = valor.partition(":")
+        resto = separador + puerto
+    if resto:
+        sufijo = _SUFIJO_PUERTO.fullmatch(resto)
+        if sufijo is None or int(sufijo.group(1)) > PUERTO_MAXIMO:
             return ""
-        return valor[: fin + 1]
-    return valor.split(":")[0]
+    return host
 
 
 class HostPermitido(TrustedHostMiddleware):
-    """`TrustedHostMiddleware` que acepta literales IPv6 con puerto (`[::1]:8000`).
+    """`TrustedHostMiddleware` que valida la cabecera `Host` completa y cuyo 400 lleva anti-framing.
 
-    El de Starlette 0.46 corta el `Host` en el primer `:` y convierte `[::1]:8000` en `[`, así que
-    nunca aceptaría `[::1]`. Este compara con `host_sin_puerto`; el resto del comportamiento es el
-    del original (400 "Invalid host header" para cualquier otro host), salvo que no redirige a
-    `www.` y que el 400 lleva las cabeceras anti-framing (se genera fuera de `CabecerasSeguridad`).
+    Acepta un host de `allowed_hosts`, con o sin `:puerto` (dígitos ASCII, de 1 a 65535, sin ceros
+    a la izquierda), incluidos los literales IPv6 (`[::1]`, `[::1]:8000`); cualquier otra cabecera
+    (`localhost:abc`, `localhost:0`, `localhost:65536`, `localhost:8765/abc?x=`, `[::1]x`, con
+    espacios...) responde 400 "Invalid host header" (`host_sin_puerto`, decisiones 33 y 35). La
+    comparación con la lista es exacta: no pasa a minúsculas (`LOCALHOST` -> 400).
+
+    Origen: el de Starlette 0.46 cortaba el `Host` en el primer `:` (`[::1]:8000` -> `[`) y no
+    aceptaba nunca `[::1]`. El de Starlette 1.10 ya no tiene ese problema: lo analiza con
+    `starlette._utils.parse_host_header` (`[::1]:8000` -> host `[::1]`, puerto `8000`) y rechaza
+    el puerto no numérico. La subclase sigue haciendo falta porque su 400 sale sin cabeceras: este
+    se genera fuera de `CabecerasSeguridad` y las lleva por su cuenta (R-12). No se usa
+    `parse_host_header` porque es interna de Starlette. Tampoco redirige a `www.`.
+
+    Reemplaza el `__call__` y usa `allowed_hosts` y `allow_any`, que arma el `__init__` del padre:
+    al actualizar Starlette, revisar que sigan existiendo y correr `tests/test_seguridad.py`.
     """
 
     def __init__(self, app: ASGIApp, allowed_hosts: Sequence[str] | None = None) -> None:

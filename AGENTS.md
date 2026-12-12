@@ -5,7 +5,7 @@ App web para que un operador cargue, modifique y dé de baja movimientos de ingr
 de la empresa. A las 17 h envía por mail a los socios los movimientos del día.
 
 ## Stack
-- Python 3.12 · FastAPI 0.115 · Uvicorn
+- Python 3.12 · FastAPI 0.168 (Starlette 1.10) · Uvicorn
 - Jinja2 + HTMX (sin SPA)
 - SQLite · SQLAlchemy 2.x · Alembic
 - Clasificación: reglas por palabra clave sobre la descripción (AC-01..05 egresos, AC-06..08 ingresos);

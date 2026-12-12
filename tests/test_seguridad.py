@@ -4,17 +4,21 @@ Las rutas `/_prueba*` existen solo en este módulo: se agregan a la app del fixt
 ejercitar la capa de seguridad sin depender de rutas reales (que llegan en el Block 4).
 """
 
+import asyncio
 import logging
 import os
 import subprocess
 import sys
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from app.config import BASE_DIR, ConfigError, cargar_config
 from app.registro import configurar_registro
+from app.seguridad import host_sin_puerto
+from tests.ayudas import assert_cabeceras_seguridad
 
 MENSAJE_LOOPBACK = "Acceso permitido solo desde esta máquina"
 MENSAJE_ORIGEN = "Origen no permitido"
@@ -78,10 +82,18 @@ def sin_cliente(app):
     return envoltorio
 
 
-def assert_cabeceras_seguridad(respuesta, caso: str = "") -> None:
-    assert respuesta.headers.get("X-Frame-Options") == "DENY", caso
-    assert "frame-ancestors 'none'" in respuesta.headers.get("Content-Security-Policy", ""), caso
-    assert respuesta.headers.get("X-Content-Type-Options") == "nosniff", caso
+def registrar_host(app, recibidos: list[bytes | None]):
+    """Envoltorio ASGI solo de test: anota la cabecera `Host` cruda (bytes) de cada pedido HTTP.
+
+    Sirve para comprobar que lo que mandó el test es exactamente lo que recibe la app.
+    """
+
+    async def envoltorio(scope, receive, send):
+        if scope["type"] == "http":
+            recibidos.append(dict(scope["headers"]).get(b"host"))
+        await app(scope, receive, send)
+
+    return envoltorio
 
 
 def test_pedido_loopback_aceptado(cliente_prueba, ejecuciones):
@@ -168,6 +180,144 @@ def test_host_ajeno_rechazado_400(cliente_prueba, ejecuciones, host):
 
     assert respuesta.status_code == 400
     assert respuesta.text == "Invalid host header"
+    assert ejecuciones == []
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "localhost:abc",
+        "localhost:",
+        "localhost:8765/abc?x=",
+        "localhost:8000:1",
+        "localhost:+80",
+        "127.0.0.1:80a",
+        "[::1]:",
+        "[::1]:abc",
+        "[::1]x",
+        " localhost",
+        "localhost ",
+        "localhost :8000",
+        "localhost: 8000",
+        ":8000",
+    ],
+)
+def test_host_mal_formado_rechazado_400(cliente_prueba, ejecuciones, host):
+    # Decisión 33: además del host permitido, el puerto (si lo hay) son solo dígitos ASCII. El
+    # ticket de login va a construir direcciones a partir del pedido (CVE-2026-48710).
+    respuesta = cliente_prueba.get("/_prueba", headers={"Host": host})
+
+    assert respuesta.status_code == 400
+    assert respuesta.text == "Invalid host header"
+    assert_cabeceras_seguridad(respuesta, host)
+    assert ejecuciones == []
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["localhost:8²", "localhost:٣"],
+    ids=["superindice", "digito-arabe-indico"],
+)
+def test_host_con_puerto_de_digitos_no_ascii_mal_formado(host):
+    # `"²".isdigit()` y `re.fullmatch(r"\d", "٣")` son verdaderos, pero no son dígitos ASCII. Acá
+    # se prueba la función; `localhost:8²` se prueba además por HTTP en el test siguiente. `٣` no
+    # entra en latin-1, que es como la app decodifica las cabeceras, así que por HTTP nunca le
+    # llegaría como `٣`.
+    assert host_sin_puerto(host) == ""
+
+
+def test_host_con_puerto_no_ascii_por_http_rechazado_400(
+    cliente_prueba, url_base, cliente_local, ejecuciones
+):
+    # Un cliente real manda `localhost:8²` como los bytes latin-1 `localhost:8\xb2`. El
+    # `TestClient` no sirve para esto: con un `str` no ASCII, httpx lanza `UnicodeEncodeError`, y
+    # con bytes, el transporte del `TestClient` los decodifica y los vuelve a codificar en UTF-8
+    # (`\xc2\xb2`), así que la app recibiría otra cosa. `httpx.ASGITransport` pasa los bytes
+    # crudos; `registrar_host` comprueba que llegaron así.
+    recibidos: list[bytes | None] = []
+    transporte = httpx.ASGITransport(
+        app=registrar_host(cliente_prueba.app, recibidos), client=cliente_local
+    )
+    cabecera = "localhost:8²".encode("latin-1")
+
+    async def pedir() -> httpx.Response:
+        async with httpx.AsyncClient(transport=transporte, base_url=url_base) as cliente:
+            return await cliente.get("/_prueba", headers={"Host": cabecera})
+
+    respuesta = asyncio.run(pedir())
+
+    assert recibidos == [b"localhost:8\xb2"]  # llegó a la app tal cual, un byte por carácter
+    assert respuesta.status_code == 400
+    assert respuesta.text == "Invalid host header"
+    assert_cabeceras_seguridad(respuesta, "localhost:8²")
+    assert ejecuciones == []
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "localhost:1",
+        "localhost:8000",
+        "localhost:65535",
+        "127.0.0.1:1",
+        "127.0.0.1:65535",
+        "[::1]:1",
+        "[::1]:65535",
+    ],
+)
+def test_host_con_puerto_en_rango_aceptado(cliente_prueba, ejecuciones, host):
+    # Decisión 35: el puerto va de 1 a 65535, ambos incluidos.
+    respuesta = cliente_prueba.get("/_prueba", headers={"Host": host})
+
+    assert respuesta.status_code == 200
+    assert ejecuciones == ["GET"]
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "localhost:0",
+        "localhost:00",
+        "localhost:65536",
+        "localhost:99999",
+        "localhost:100000",
+        "localhost:99999999999",
+        "127.0.0.1:0",
+        "127.0.0.1:70000",
+        "[::1]:0",
+        "[::1]:65536",
+        # Ceros a la izquierda: solo la forma decimal canónica (supuesto de la ronda 2).
+        "localhost:08000",
+        "localhost:065535",
+        "[::1]:08000",
+        # Más dígitos de los que `int()` acepta (4300): tiene que ser 400, no un 500.
+        pytest.param("localhost:" + "9" * 5000, id="localhost:9x5000"),
+        pytest.param("localhost:" + "0" * 5000 + "8000", id="localhost:0x5000-8000"),
+    ],
+)
+def test_host_con_puerto_fuera_de_rango_rechazado_400(cliente_prueba, ejecuciones, host):
+    # Decisión 35 (completa la 33): `urlsplit(...).port` lanza `ValueError` con un puerto mayor a
+    # 65535, y el ticket de login va a construir direcciones a partir del pedido.
+    respuesta = cliente_prueba.get("/_prueba", headers={"Host": host})
+
+    assert respuesta.status_code == 400
+    assert respuesta.text == "Invalid host header"
+    assert_cabeceras_seguridad(respuesta, host[:40])
+    assert ejecuciones == []
+
+
+@pytest.mark.parametrize(
+    "host",
+    ["LOCALHOST", "LocalHost:8000", "LOCALHOST:8000", "Localhost", "LOCALHOST:65535"],
+)
+def test_host_en_mayusculas_rechazado_400(cliente_prueba, ejecuciones, host):
+    # La comparación con `HOSTS_PERMITIDOS` es exacta y distingue mayúsculas: un navegador
+    # siempre manda el host en minúsculas, así que otra forma no viene de la propia app.
+    respuesta = cliente_prueba.get("/_prueba", headers={"Host": host})
+
+    assert respuesta.status_code == 400
+    assert respuesta.text == "Invalid host header"
+    assert_cabeceras_seguridad(respuesta, host)
     assert ejecuciones == []
 
 

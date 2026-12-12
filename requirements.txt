@@ -4,9 +4,11 @@
 # Regenerar el lock tras cambiar este archivo (el lock es para Linux/WSL, donde corre la app):
 #   uv pip compile requirements.txt -o requirements.lock --python-version 3.12 --python-platform x86_64-unknown-linux-gnu
 # passlib/bcrypt llegan con el login; entonces fijar bcrypt==4.0.1 (passlib falla con 4.1+).
-fastapi==0.115.14
+fastapi==0.168.0
 # Fijada aparte: app.seguridad.HostPermitido reemplaza el __call__ de su TrustedHostMiddleware.
-starlette==0.46.2
+# Al actualizarla: revisar HostPermitido, correr tests/test_seguridad.py y
+# tests/test_regresion_cve.py, y `uvx pip-audit -r requirements.lock` (decisión 32).
+starlette==1.10.0
 uvicorn[standard]==0.56.0
 jinja2==3.1.6
 python-multipart==0.0.34
