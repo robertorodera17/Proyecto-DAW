@@ -513,3 +513,9 @@ def test_alta_sin_descripcion_monto_ni_fecha_en_el_pedido_422(cliente, fabrica):
         assert ERROR_OBLIGATORIO in pagina.textos[f"error-{campo}"], campo
         assert pagina.inputs[campo] == "", campo
     assert cantidad_filas(fabrica) == 0
+
+
+def test_boton_de_envio_dice_aceptar(cliente):
+    html = cliente.get("/movimientos/nuevo").text
+    assert '<button type="submit">Aceptar</button>' in html
+    assert "Guardar" not in html
