@@ -3,8 +3,8 @@
 
 Three things, none of them tool-specific:
 
-  1. Materialize `.daw-state.json` if the repo does not have one yet, and keep
-     the runtime files out of git.
+  1. Read the phase (`daw_state.resolve`: no state file is IDLE, and nothing
+     is written for it), and keep the runtime files out of git.
   2. Warn when another session is already working in this same directory —
      there is ONE state file per directory, so two sessions clobber each other
      whatever tool they run under. The markers are shared across tools on
@@ -35,28 +35,15 @@ STALE_SECONDS = 2 * 60 * 60          # a marker not refreshed in 2h is a dead se
 # writer — and `.daw-work/` was missing from it. That directory holds the commit
 # message, the merge proposal and the PR body the model drafts, so the runtime
 # that never saw an installer offered them all to the next `git add -A`.
-GITIGNORE_ENTRIES = (".daw-state.json", ".daw-paused/", ".daw-sessions/",
+# `daw/tickets/` is never in it: a ticket's state is committed on its branch.
+GITIGNORE_ENTRIES = (".daw-state.json", ".daw-paused/", ".daw-sessions/",  # daw:legacy-state
                      ".daw-work/", ".daw-journal.jsonl", ".daw/**/__pycache__/")
-
-IDLE_STATE = {
-    "tier": None,
-    "phase": "IDLE",
-    "ticket": None,
-    "title": None,
-    "tracker": None,
-    "gates": {},
-    "block": None,
-    "autonomy": None,
-    "discovery": None,
-    "history": [],
-}
-
 
 def safe_id(session_id):
     """A session id arrives from the harness and is used as a FILENAME.
 
     Written straight through, an id shaped like a path escapes the sessions
-    directory: `--session-id ../.daw-state.json` would replace the pipeline
+    directory: `--session-id ../<the state file>` would replace the pipeline
     state with a timestamp and report success. Whatever the harness calls a
     session, on disk it is one flat name.
     """
@@ -65,36 +52,32 @@ def safe_id(session_id):
 
 
 def ensure_state(repo):
-    """Create the state file if absent. Returns the current phase.
+    """The current phase. Writes nothing (#102).
 
-    Everything here fails OPEN except where that would be a lie. A read-only
-    checkout is not worth failing over — but a state file that exists and cannot
-    be read is not IDLE, it is unknown, and saying "IDLE" clears the agent to
-    start fresh work on top of a ticket that may be mid-flight.
+    A checkout with no state file is IDLE: the resolver finds the ticket's file
+    on its branch, the CLASSIFY file, or an open legacy ticket's, and nothing
+    else. A state file that exists and cannot be read (or breaks the schema) is
+    not IDLE, it is unknown, and saying "IDLE" clears the agent to start fresh
+    work on top of a ticket that may be mid-flight.
     """
-    path = os.path.join(repo, ".daw-state.json")
+    path = _state_module().state_path(repo)
     if not os.path.exists(path):
-        try:
-            # Written whole and moved into place: a truncated create leaves a
-            # zero-byte file that every later read calls IDLE, forever.
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(IDLE_STATE, fh, indent=2)
-                fh.write("\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)
-        except OSError:
-            return "IDLE"
         return "IDLE"
     try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
+        data = _state_module().load(path)
         if not isinstance(data, dict):
             raise ValueError("not an object")
         return data.get("phase", "IDLE")
     except (OSError, ValueError):
         return "UNREADABLE"
+
+
+def _state_module():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import daw_state
+    return daw_state
 
 
 def ensure_gitignore(repo):
@@ -296,6 +279,9 @@ def enforcement_drift(repo):
     return lines
 
 
+GIT_TIMEOUT = 10   # seconds for a local git call, as forge._git uses
+
+
 def awaiting_review(repo, timeout=5):
     """Your open pull requests in this repo, or why they could not be read.
 
@@ -317,9 +303,13 @@ def awaiting_review(repo, timeout=5):
     """
     CANNOT = "🔕 DAW: could not check your open pull requests — "
     SHOWN = 8
+    # A local call, with a local budget: `timeout` is the forge's, a statement
+    # about the network. Under load (a mutation shard runs several suites at
+    # once) a local `git remote` took longer than a 1 s forge budget, and the
+    # boot said git could not read the remotes when git was only slow (#139).
     try:
         remote = subprocess.run(["git", "-C", repo, "remote"], capture_output=True,
-                                text=True, timeout=timeout)
+                                text=True, timeout=GIT_TIMEOUT)
     except Exception:
         remote = None
     if remote is None or remote.returncode != 0:
@@ -333,39 +323,24 @@ def awaiting_review(repo, timeout=5):
         return []
     if not remote.stdout.strip():
         return []                      # no remote: no pull requests to have, and no noise
+    # `forge.py` picks the forge (`gh` on GitHub, `az` on Azure DevOps) and says
+    # why it could not look, naming the CLI that failed. Every failure of the
+    # CLI arrives as its own sentence: a missing CLI is not a timeout, and a
+    # timeout is not "you have no pull requests".
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
-        out = subprocess.run(["gh", "pr", "list", "--author", "@me", "--state", "open",
-                              # Explicit, because gh's default page size is its
-                              # business and not ours. The count below is what
-                              # the user acts on, so it has to be a count of the
-                              # same thing every time.
-                              "--limit", "30",
-                              "--json", "number,title,headRefName,reviewDecision,updatedAt"],
-                             cwd=repo, capture_output=True, text=True, timeout=timeout,
-                             stdin=subprocess.DEVNULL)
-    except FileNotFoundError:
-        return [CANNOT + "`gh` is not installed."]
-    except subprocess.TimeoutExpired:
-        return [CANNOT + f"the forge did not answer in {timeout}s."]
+        import forge
+    except ImportError:
+        return [CANNOT + "forge.py, which asks the forge, could not be loaded."]
+    try:
+        prs, why = forge.open_prs_by_me(repo, limit=30, timeout=timeout)
     except Exception as exc:
-        # Anything else — a locale that cannot decode gh's output, a permission
-        # error on the executable — used to be reported as a timeout, which is a
-        # statement about the network that nobody established.
-        return [CANNOT + f"{type(exc).__name__} while running gh."]
-    if out.returncode != 0:
-        why = (out.stderr or "").strip().splitlines()
-        detail = why[0][:120] if why else f"gh exited {out.returncode}"
-        return [CANNOT + detail]
-    try:
-        prs = json.loads(out.stdout or "[]")
-    except ValueError:
-        return [CANNOT + "gh returned something unparseable."]
-    # Shape-checked, not trusted. `gh` returning an object, or a list of strings,
-    # crashed the boot on `pr.get` — and a session boot that raises takes the
-    # phase announcement down with it, which is the one line that must survive.
-    if not isinstance(prs, list):
-        return [CANNOT + "gh returned something that is not a list of pull requests."]
-    prs = [p for p in prs if isinstance(p, dict)]
+        return [CANNOT + f"{type(exc).__name__} while asking the forge."]
+    if why:
+        return [CANNOT + why]
+    # Shape-checked in `forge.py`, the one place that reads the CLI's answer:
+    # what arrives here is a list of dicts. A second check here would hide a
+    # broken one there, and the tests could no longer tell.
     if not prs:
         return []
     lines = [f"🔎 DAW: {len(prs)} open pull request(s) of yours in this repo:"]
@@ -416,7 +391,11 @@ def pending_subtickets(repo):
         return []
 
     try:
-        with open(os.path.join(repo, ".daw-state.json"), encoding="utf-8") as fh:
+        ds = _state_module()
+        path = ds.state_path(repo)
+        if not os.path.exists(path):
+            path = ds.legacy_path(repo)     # the closeouts a legacy history records
+        with open(path, encoding="utf-8") as fh:
             state = json.load(fh)
     except (OSError, ValueError):
         return []
@@ -491,13 +470,13 @@ def config_lines(repo, phase, declined):
             return []
     except daw_config.Invalid as why:
         return ["⚠️ DAW: .daw/config.yml is invalid (%s). It is not read as the default: "
-                "validating a spec refuses until it is fixed. Fix the file between tickets, "
-                "or run /daw-init again with --force." % why]
+                "what reads a setting from it refuses until it is fixed. Fix the file between "
+                "tickets, or run /daw-init again with --force." % why]
     if phase != "IDLE" or any(key == "init" for _, key, _ in declined):
         return []
-    return ["DAW: this project has no .daw/config.yml. Offer the user /daw-init, which asks "
-            "two questions and writes it (the spec format: daw or openspec). Skipping it "
-            "keeps today's flow. If they decline, add `<!-- daw:declined init daw-init -->` "
+    return ["DAW: this project has no .daw/config.yml. Offer the user /daw-init, which writes "
+            "it and lays out openspec/ where there is none; it asks nothing about a format. "
+            "Skipping it keeps today's flow. If they decline, add `<!-- daw:declined init daw-init -->` "
             "to AGENTS.md and this offer stays quiet."]
 
 
@@ -569,7 +548,8 @@ def compaction_nudge(orchestrator):
         "DAW POST-COMPACTION: the summary you are now working from is not the pipeline. "
         "RE-RUN the orchestrator's boot sequence before answering the user:\n"
         f"\n1. Read `{orchestrator}` (global agent rules + phase router)."
-        "\n2. Read the repo's `.daw-state.json` (phase, tier, ticket, title, gates, autonomy —"
+        "\n2. Read the ticket's state, `daw/tickets/<ID>/state.json` on its branch (phase, tier,"
+        "\n   ticket, title, gates, autonomy —"
         "\n   absent or null means assisted; this is what a compaction used to lose)."
         f"\n3. In `{orchestrator}`, find the \"Router: Phase `{{phase}}`\" section and load ONLY "
         "the files it lists."
@@ -577,6 +557,40 @@ def compaction_nudge(orchestrator):
         "\nDo NOT answer without completing these 4 steps. The state machine is re-read from "
         "disk, never inferred from a post-compaction summary."
     )
+
+
+def _model_from(event):
+    """The model the tool's own hook input names, or `unknown`.
+
+    Read from the hook's stdin and nowhere else: never the tool's credentials,
+    settings or private files. Self-reported by the tool, recorded as such.
+    """
+    model = event.get("model") if isinstance(event, dict) else None
+    if isinstance(model, dict):
+        model = model.get("id") or model.get("display_name")
+    return model if isinstance(model, str) and model.strip() else "unknown"
+
+
+def record_session(repo, tool, measures, event):
+    """`{"record": "session", ...}` in the journal: which tool this session ran
+    on, which model it said it was, and what its hooks can measure — so `daw
+    report` says "not measured" from what was recorded, never from a guess.
+    Best effort: a session boot never fails over bookkeeping."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import daw_receipt
+        try:
+            measures = json.loads(measures) if measures else {}
+        except ValueError:
+            measures = {}
+        if not isinstance(measures, dict):
+            measures = {}
+        record = {"record": "session", "at": daw_receipt.now_iso(), "tool": tool,
+                  "model": _model_from(event), "measures": measures}
+        with open(os.path.join(repo, daw_receipt.JOURNAL), "a", encoding="utf-8") as fh:
+            fh.write(daw_receipt._journal_line(record) + "\n")
+    except Exception:                                         # noqa: BLE001
+        pass
 
 
 def main():
@@ -600,7 +614,20 @@ def main():
                     help="Emit the post-compaction reminder instead of the boot "
                          "message. Every tool compacts, so the wording is the "
                          "method's and the event name is the adapter's.")
+    ap.add_argument("--tool", default=None,
+                    help="the adapter's id; with it, a `session` record is journaled")
+    ap.add_argument("--measures", default=None,
+                    help="what this tool's hooks measure, as its adapter.json declares (JSON)")
+    ap.add_argument("--hook-input", action="store_true",
+                    help="read the tool's hook event from stdin, for the model it names")
     args = ap.parse_args()
+
+    event = {}
+    if args.hook_input:
+        try:
+            event = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            event = {}
 
     repo = args.repo
     # First, before anything reads a runtime file by its name.
@@ -636,14 +663,16 @@ def main():
     # pipeline, it is litter.
     #
     # So under a plugin DAW stays read-only until a ticket exists. The first
-    # transition writes `.daw-state.json` through the ordinary path, and from
-    # then on this repo has a pipeline and is treated like any other.
-    started = dropped_in or os.path.exists(os.path.join(repo, ".daw-state.json"))
+    # transition writes the state through the ordinary path, and from then on
+    # this repo has a pipeline and is treated like any other.
+    started = dropped_in or _state_module().resolve(repo)[0] != "none"
     if started:
         phase = ensure_state(repo)
         ensure_gitignore(repo)
     else:
         phase = "IDLE"
+    if started and args.tool and not args.quiet:
+        record_session(repo, args.tool, args.measures, event)
 
     # No id, no marker. A pid is not a session: the pre-write hook runs on EVERY
     # edit, and each run had a pid of its own, so a repo with one person working
@@ -653,6 +682,15 @@ def main():
     # session-start hook does) still refreshes the one marker that means it.
     session_id = safe_id(args.session_id) if args.session_id else ""
     others, announced = other_live_sessions(repo, session_id) if started else (0, True)
+
+    # The session's harness, for `daw take` (#104): its process id and start
+    # time, so a reservation whose session died is known on this host. The
+    # hook is the harness's child (the adapters `exec` into this script), and
+    # only the session start records it: a per-write `--quiet` run does not.
+    if started and session_id and not args.quiet:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import daw_lease
+        daw_lease.record_live(repo, session_id, os.getppid())
 
     lines = []
     # First, above everything: if the enforcement itself was changed, nothing
@@ -672,7 +710,7 @@ def main():
     if others:
         lines += [
             f"⚠️ DAW: {others} other session(s) are working in THIS SAME directory.",
-            "   They share one .daw-state.json and will clobber each other — one changes phase and",
+            "   They share one checkout's state and will clobber each other — one changes phase and",
             "   the other finds out when a hook stops it. To work in parallel, give each one its own",
             "   worktree: git worktree add ../<repo>-<TICKET> -b feat/<TICKET>",
         ]
@@ -705,6 +743,15 @@ def main():
                 "rewritten.",
             ]
 
+    # Why the ticket waits, and the answer a person gave since its last
+    # transition (#109): the next session reads it from the journal.
+    if started:
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import daw_park
+            lines += daw_park.boot_lines(repo)
+        except Exception:                                    # noqa: BLE001
+            pass
     all_declined = declined_recommendations(repo)
     lines += config_lines(repo, phase, all_declined)
     # The init offer's decline is not a context recommendation, and pointing at
@@ -730,18 +777,23 @@ def main():
             "DAW comes from a plugin here. Do NOT install DAW into this repo — no install.sh, no "
             f"copying .daw/ — resolve the method's `.daw/...` references under {method}. The "
             "context file (AGENTS.md) is the PROJECT's: never put DAW content in it — no DAW "
-            "blocks, no template boilerplate, no phase references. Only .daw-state.json, its "
-            ".gitignore entry and the phase artifacts (docs/) belong in the repo.\n"
+            "blocks, no template boilerplate, no phase references. Only the ticket's folder "
+            "(daw/tickets/<ID>/, which DAW writes and commits), the .gitignore entries and the "
+            "phase artifacts (docs/) belong in the repo.\n"
             "Work that changes this repo starts by CLASSIFYING it into a ticket and walking the "
             "phases — NEVER by writing code first. IDLE does not mean free to code; it means no "
             "ticket has been started yet. A hand-written state file that skips the transitions is "
             "not a started ticket."
         )
+    if started and session_id:
+        lines.append(
+            f"DAW: this session's id is {session_id}. A ticket is reserved for it with "
+            f"`daw.py take <ID> --session {session_id}` and freed with `daw.py release <ID> --session {session_id}`.")
     lines.append(
         f"DAW is active (phase {phase}). If the DAW orchestrator is not already in your context, "
         f"read {orch} now and run its Boot Sequence, silently, before answering."
         if phase != "UNREADABLE" else
-        "⚠️ DAW: .daw-state.json exists but cannot be read. This is NOT an idle pipeline — a "
+        "⚠️ DAW: the state file exists but cannot be read. This is NOT an idle pipeline — a "
         "ticket may be mid-flight. Do not start new work: restore the file from the last good "
         "version, or reset it to an idle state, and say so before continuing."
     )
@@ -764,6 +816,6 @@ if __name__ == "__main__":
         raise
     except BaseException as exc:                  # noqa: BLE001 — breadth is the point
         print("⚠️ DAW: the session boot could not run (%s: %s). This is NOT an idle "
-              "pipeline — a ticket may be mid-flight. Read .daw-state.json yourself before "
+              "pipeline — a ticket may be mid-flight. Read the ticket's state yourself before "
               "starting anything, and tell the user." % (type(exc).__name__, exc))
         sys.exit(0)

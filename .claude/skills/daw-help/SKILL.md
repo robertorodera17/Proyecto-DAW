@@ -44,9 +44,9 @@ The installer:
 
 **Installing is activating**: once it is in, the pipeline is live in that repo.
 
-Then set the project up with `/daw-init`: it asks which spec format the project uses (DAW's own, or
-OpenSpec) and writes `.daw/config.yml`, the project's DAW settings, validated against its schema.
-Commit it. Skipping it keeps the default flow.
+Then set the project up with `/daw-init`: it writes `.daw/config.yml`, the project's DAW settings,
+validated against its schema, and lays out `openspec/` where there is none (a new ticket's what is
+an OpenSpec change). It asks nothing about a format. Commit it. Skipping it keeps the default flow.
 
 Then fill in the "Stack" section of `AGENTS.md`. Without it, DAW has nothing to plan or implement
 against, and it will stop and ask.
@@ -84,9 +84,20 @@ current bytes (the PRD, the spec, the threat model, the SAST report, the test ru
 verification verdict); `commit` asks git; `pr` asks the forge. Editing the document after validating
 it stops the receipt matching.
 
-**What that does not say:** DAW does not run your suite and does not scan your code. The receipts
-attest that the *report* is complete — not that the work it describes was done right. A complete
+**What that does not say:** DAW does not scan your code, and it runs your tests only through the
+command `tests.local` declares (`daw test red|green <block>`, whose receipts the pre hook and
+VERIFY's F-VER-07 read). The other receipts attest that the *report* is complete — not that the work it describes was done right. A complete
 report can still be a false one; what it can no longer be is absent or vague.
+
+## 2c. Who works a ticket
+
+Each step of a ticket is committed and pushed to its branch on origin. To reserve a ticket for
+your session, so no other session or machine moves it while you work:
+
+- `python3 .daw/scripts/daw.py take <ID> --session <id>` — the session start prints the id. It
+  refuses a ticket another live session owns, naming the owner and its last heartbeat.
+  `--orphan` takes over one whose owner went silent (its leftovers are saved as a checkpoint).
+- `python3 .daw/scripts/daw.py release <ID> --session <S>` — frees it. A pause and the closeout free it too.
 
 ## 3. Work on two things at once
 
@@ -99,7 +110,8 @@ git worktree add ../myapp-FEAT-002 -b feat/FEAT-002
 ## 4. Uninstall
 
 DAW touches none of your code: everything lives in `.daw/`, the `BEGIN DAW` block of the context
-file, your tool's hooks, and `.daw-state.json` (gitignored). Remove those pieces and it is gone.
+file, your tool's hooks, the runtime it keeps out of git (`.daw-sessions/`, `.daw-work/`, the journal), and the
+`daw/tickets/<ID>/` folders it committed on ticket branches. Remove those pieces and it is gone.
 
 ## More information
 

@@ -37,6 +37,15 @@
             "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/confirm-commit.sh\""
           }
         ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/subagent.sh\" start"
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -58,6 +67,15 @@
             "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/validate-state-postwrite.sh\""
           }
         ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/subagent.sh\" end"
+          }
+        ]
       }
     ],
     "PreCompact": [
@@ -66,6 +84,16 @@
           {
             "type": "command",
             "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/pre-compact.sh\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/stop.sh\""
           }
         ]
       }

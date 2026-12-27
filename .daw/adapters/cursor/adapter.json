@@ -1,0 +1,71 @@
+{
+  "$schema": "../adapter.schema.md",
+  "id": "cursor",
+  "label": "Cursor",
+  "plugin_install": false,
+  "docs": "https://cursor.com/docs/hooks",
+  "skills": {
+    "dir": ".cursor/skills",
+    "note": "Cursor's own location. It also reads .agents/skills and other tools' directories for compatibility, but DAW installs into the tool's native path."
+  },
+  "agents": {
+    "dir": ".cursor/agents",
+    "filename": "{name}.md",
+    "frontmatter": {
+      "name": "{name}",
+      "description": "{description}",
+      "model": "{model}"
+    },
+    "when_readonly": {
+      "readonly": true
+    }
+  },
+  "wiring": [
+    {
+      "from": "hooks",
+      "to": ".cursor/hooks/daw",
+      "chmod": "+x"
+    }
+  ],
+  "settings_merge": {
+    "from": "hooks.json",
+    "to": ".cursor/hooks.json",
+    "merge_key": "hooks",
+    "base": {
+      "version": 1
+    }
+  },
+  "context_file": "AGENTS.md",
+  "choice_prompt": {
+    "tool": "ask question tool",
+    "note": "the ask question tool — skills and subagents can be told to use it"
+  },
+  "measures": {
+    "human_wait": false,
+    "subagents": false,
+    "model": false
+  },
+  "_measures_note": "What `daw report` can measure on this tool (docs/MEASURING.md). No user-prompt, end-of-turn or subagent event is wired for this tool yet (its hook documentation was not confirmed for them), so these are reported as not measured, never as zero.",
+  "headless": {
+    "argv": [
+      "cursor-agent",
+      "-p"
+    ],
+    "prompt": "arg",
+    "prompt_args": [
+      "{prompt}"
+    ],
+    "permission_args": [],
+    "full_access_args": [
+      "--force"
+    ],
+    "model_arg": [
+      "--model",
+      "{model}"
+    ],
+    "hooks_headless": "unverified",
+    "hooks_needs": "a login (CURSOR_API_KEY or `cursor-agent login`); whether .cursor/hooks.json loads under -p has not been driven against the live tool, so no unattended run starts on it until it is",
+    "source": "https://cursor.com/docs/cli/headless"
+  },
+  "_headless_note": "Cursor's CLI takes its tool allowlist from the `permissions` of .cursor/cli.json, not from a flag, so `permission_args` is empty and the allowlist is the project's."
+}

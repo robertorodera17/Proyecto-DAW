@@ -49,6 +49,17 @@ _spec = _ilu.spec_from_file_location(
 _catalog = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(_catalog)
 
+# Loaded once per process and registered, so every module that asks holds
+# the SAME function: one matcher, not two copies that happen to agree today.
+_branch = sys.modules.get("daw_branch")
+if _branch is None:
+    _bspec = _ilu.spec_from_file_location(
+        "daw_branch",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "daw_branch.py"))
+    _branch = _ilu.module_from_spec(_bspec)
+    _bspec.loader.exec_module(_branch)
+    sys.modules["daw_branch"] = _branch
+
 ALLOWED = re.compile(r"^(docs/daw/.*|\.gitignore|daw-family\.md)$")
 
 _MAP_NAMES = ("daw-family.md", "familia.md")
@@ -63,17 +74,9 @@ def _slug_from_url(url):
     return m.group(1) if m else None
 
 
-def _ticket_names_branch(ticket, head):
-    """Does this branch NAME the ticket, as the branch convention writes it
-    (`<prefix>/<TICKET>-short-name`)? Never a substring — T-1 must not close
-    on T-11's merge — and never the index machinery's own
-    `chore/<TICKET>-row-*` branches: a row update PR is not anyone's child
-    work, and it must not satisfy the done-law for the workspace's row."""
-    seg = (head or "").split("/", 1)[-1].lower()
-    t = (ticket or "").lower()
-    if not t or seg.startswith(t + "-row-"):
-        return False
-    return seg == t or seg.startswith(t + "-")
+# The matcher lives in daw_branch.py, the one place every gate asks it (#95):
+# the alias keeps this module's callers and tests as they were.
+_ticket_names_branch = _branch.ticket_names_branch
 
 
 def _row_pattern(short):
@@ -127,12 +130,19 @@ def _ws_slug(root):
         agents = open(os.path.join(root, "AGENTS.md"), encoding="utf-8").read()
     except OSError:
         agents = ""
-    section = _catalog.family_section(agents)
-    if section:
-        slug = re.sub(r"\s*\(.*\)$", "", section.get("workspace", "")).strip()
-        if "/" in slug:
-            return slug
-    return None
+    # The one parser of the Workspace field (#100). An Azure DevOps workspace,
+    # or a field that is not a slug, is no GitHub workspace to hand to `gh`.
+    import daw_workspace
+    try:
+        ws = daw_workspace.declared(agents)
+    except daw_workspace.Invalid as why:
+        print("family_index_pr: %s." % why, file=sys.stderr)
+        return None
+    refused = daw_workspace.refuse_azure(ws, "family_index_pr")
+    if refused:
+        print(refused, file=sys.stderr)
+        return None
+    return ws["slug"] if ws else None
 
 
 def publish(root, ticket):
@@ -214,15 +224,27 @@ def merge(root, pr, slug=None):
 
 def _merged_child_pr(child_slug, ticket):
     """The forge's answer: a MERGED PR in the child whose branch names the
-    ticket. Returns its number, or None."""
-    code, out, _ = _run(["gh", "pr", "list", "--repo", child_slug, "--state", "merged",
-                         "--json", "number,headRefName", "--limit", "200"])
-    if code != 0:
-        return None
-    for row in json.loads(out or "[]"):
-        if _ticket_names_branch(ticket, row.get("headRefName")):
-            return row.get("number")
-    return None
+    ticket. Returns `(number, error)`, three readings apart:
+    `(n, None)` merged, `(None, None)` the forge answered and none does,
+    `(None, "<why>")` the forge could not be asked. A failed question is
+    never the forge's "none merged" — that lie steers a person to abandon
+    finished work."""
+    # One question for the family (#107): `forge.merged_pr_for`, the one
+    # `daw part` and the family gate ask.
+    import forge
+    why = []
+    pr = forge.merged_pr_for(child_slug, ticket, why=why)
+    if pr is forge.NO_VERDICT:
+        return None, ((why[0] if why else "") or "the forge could not be asked")[:200]
+    return pr, None
+
+
+def _unasked(child_slug, ticket, error):
+    """The refusal when the forge could not be asked: it names the error and
+    says to retry, and offers no way out (nothing was decided)."""
+    return ("the forge could not be asked whether a merged pull request in %s "
+            "names %s: %s. Nothing was decided; retry when `gh` answers."
+            % (child_slug, ticket, error))
 
 
 def update_row(root, ticket, row_repo, status):
@@ -265,7 +287,9 @@ def update_row(root, ticket, row_repo, status):
             except Exception:
                 pass
         child_slug = row_repo if "/" in row_repo else "%s/%s" % (owner, short)
-        pr = _merged_child_pr(child_slug, row_ticket)
+        pr, forge_err = _merged_child_pr(child_slug, row_ticket)
+        if forge_err:
+            return _fail(_unasked(child_slug, row_ticket, forge_err))
         if pr is None:
             return _fail("no MERGED pull request in %s names ticket %s — a row does "
                          "not say `done` on anyone's word. If the merge truly cannot "

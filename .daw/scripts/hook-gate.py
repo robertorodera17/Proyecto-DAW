@@ -27,6 +27,10 @@ import subprocess
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import daw_receipt  # noqa: E402  (the one clock every record is stamped with)
+import daw_state  # noqa: E402  (where the state is, #102)
 
 
 def _touch_marker(repo, session_id):
@@ -239,6 +243,80 @@ POST_CANNOT_BLOCK = {"copilot"}
 # under-matches on purpose: an extra prompt costs a keystroke, a missed one is
 # the whole defect this gate exists for. `--dry-run` writes nothing, so it is
 # the one spelling that is let through.
+# A shell write whose target is inside DAW's tickets folder: a redirect onto it,
+# or a command that writes the files it names (#102). Git is not here: the
+# agent's commits may carry the folder as DAW left it.
+_TICKET_FOLDER_WRITE = re.compile(
+    r"(?:>>?|\btee\b|\bsed\s+-\S*i|\bperl\s+-\S*i|\b(?:rm|mv|cp|truncate|dd|install|ln|"
+    r"touch|chmod|python3?\s+-c|jq\b[^|;&]*--in-place)\b)[^|;&]*?(?:^|[\s'\"=/>])(?:\./)?"
+    r"daw/tickets(?:/|\b)")
+
+
+def staged_ticket_folder_altered(repo):
+    """The refusal when the index holds a copy of `daw/tickets/` that is not
+    what DAW wrote (the working tree, which only DAW writes), or None."""
+    def names(*extra):
+        try:
+            r = subprocess.run(["git", "-C", repo or ".", "diff", "--name-only", *extra, "--",
+                                daw_state.TICKETS + "/"],
+                               capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        return set(r.stdout.split()) if r.returncode == 0 else set()
+    altered = sorted(names("--cached") & names())
+    if not altered:
+        return None
+    return ("DAW: the commit stages %s with content DAW did not write: the copy in the index "
+            "differs from the one DAW left in the working tree. The ticket's folder may ride "
+            "along with your commit only as DAW wrote it. Run `git add -- %s/` (or `git restore "
+            "--staged` it) and commit again." % (", ".join(altered), daw_state.TICKETS))
+
+
+# A shell command that writes the ticket registry branch `daw/tickets` (#106)
+# instead of `daw new`: a push to it, a checkout, switch or worktree of it, a
+# forced move or deletion of it, and `update-ref` or a fetch into it or into
+# the remote-tracking ref the gate reads offline. `daw new` is a Python script
+# and is not matched; reading the branch (`log`, `show`, `fetch origin`) is not.
+# A quote before the ref (`"daw/tickets"`, `'HEAD:daw/tickets'`) is matched too,
+# and so are git's shorthands (`heads/daw/tickets`, `remotes/origin/daw/tickets`).
+_REGISTRY_REF = r"[\"']?(?:\+?[^\s:]*:)?(?:(?:refs/)?heads/|(?:refs/)?remotes/[^\s/]+/|origin/)?daw/tickets(?![\w/.-])"
+_REGISTRY_WRITE = re.compile(
+    r"\bgit\b[^|;&]*?\s(?:"
+    r"push\b[^|;&]*\s" + _REGISTRY_REF + r"|"
+    r"(?:checkout|switch)\b[^|;&]*\s" + _REGISTRY_REF + r"|"
+    r"worktree\s+add\b[^|;&]*\s" + _REGISTRY_REF + r"|"
+    r"branch\b[^|;&]*\s-(?:-force|-delete|-move|[A-Za-z]*[fdDmM])\b[^|;&]*\s" + _REGISTRY_REF + r"|"
+    r"update-ref\b[^|;&]*\s[\"']?(?:refs/)?(?:heads|remotes/[^\s/]+)/daw/tickets(?![\w/.-])|"
+    r"fetch\b[^|;&]*:[\"']?(?:(?:refs/)?(?:heads|remotes/[^\s/]+)/)?daw/tickets(?![\w/.-])"
+    r")")
+
+
+def shell_writes_registry(command):
+    """Does this shell command write the registry branch `daw/tickets`?"""
+    return bool(_REGISTRY_WRITE.search(command or ""))
+
+
+def shell_writes_ticket_folder(command):
+    """Does this shell command write inside `daw/tickets/`?"""
+    return bool(_TICKET_FOLDER_WRITE.search(command or ""))
+
+
+# The agent's shell running `daw unpark` (#109): its CLI (`daw unpark`,
+# `daw.py unpark`) and the module's function (`daw_park.unpark(`, an import of
+# it). An unpark is a person's answer, and `--approve` stands in for the turn
+# seal of the go-back gate, so the agent that parked cannot be the one that
+# answers: a person runs it in their own terminal, or the engine between runs.
+# Over-matches on purpose, like the registry's check: a refused read costs a
+# rewording, an agent approving its own go-back is the defect.
+_UNPARK_RUN = re.compile(
+    r"\bdaw(?:\.py)?[\"']?\s+unpark\b|\bunpark\s*\(|\bimport\b[^\n|;&]*\bunpark\b")
+
+
+def shell_runs_unpark(command):
+    """Does this shell command run `daw unpark`?"""
+    return bool(_UNPARK_RUN.search(command or ""))
+
+
 _IS_COMMIT = re.compile(r"\bgit\b(?![^|&;]*--dry-run)[^|&;]*\bcommit\b")
 
 # `gh … pr … merge`, same matching bargain. The merge is the ONE act in the
@@ -262,7 +340,7 @@ _IS_PR_MERGE = re.compile(r"\bgh\b[^|&;]*\bpr\b[^|&;]*\bmerge\b")
 # order to repair cannot be carried out: restoring the header without a history
 # entry is refused for missing the entry, and adding the entry is refused because
 # that edge is not in the graph. Told to fix it, a model tried eight times and
-# then found the one thing that does work — `rm .daw-state.json` — which is
+# then found the one thing that does work — `rm <the state file>` — which is
 # precisely the outcome this net exists to prevent.
 STOP_AND_REPORT = (
     "\n\nSTOP. Do not continue the pipeline, do not repair the state, and do not delete it. "
@@ -280,9 +358,11 @@ STOP_AND_REPORT = (
 )
 
 
-def corrupt_state_reason(exc):
-    """One sentence of finding, one instruction, on every dialect."""
-    return ("DAW FSM found an ILLEGAL .daw-state.json on disk: "
+def corrupt_state_reason(exc, ticket=None):
+    """One sentence of finding, one instruction, on every dialect. A ticket's
+    corrupt state is the reason it is parked (#109), said first."""
+    lead = "%s is parked: corrupt-state. " % ticket if ticket else ""
+    return (lead + "DAW FSM found an ILLEGAL state file on disk: "
             f"{str(exc).rstrip('.')}. This can come from a Bash/jq/sed write, which bypasses "
             "the pre-write hook, or from a write that was legal when it was made and is not "
             "legal now." + STOP_AND_REPORT)
@@ -304,7 +384,7 @@ def already_reported(state_path, reason):
     try:
         with open(state_path, "rb") as fh:
             key = hashlib.sha256(fh.read() + reason.encode()).hexdigest()
-        marker = os.path.join(os.path.dirname(os.path.abspath(state_path)),
+        marker = os.path.join(daw_state.root_of(state_path),
                               ".daw-sessions", "corrupt-reported")
         os.makedirs(os.path.dirname(marker), exist_ok=True)
         if os.path.exists(marker):
@@ -316,6 +396,69 @@ def already_reported(state_path, reason):
     except OSError:
         pass
     return False
+
+
+def _corrupt_row_marker(state_path, ticket):
+    return os.path.join(daw_state.root_of(state_path), ".daw-sessions",
+                        "corrupt-row-%s" % ticket)
+
+
+def record_corrupt_row(state_path, ticket):
+    """`parked: corrupt-state` in the ticket record's row (#109), through
+    `daw_tickets`, the one writer. Bookkeeping: it never fails the hook. A
+    row that now says it leaves a marker, so the repair clears it again."""
+    try:
+        import daw_tickets
+        said = daw_tickets.set_parked(daw_state.root_of(state_path), ticket, None,
+                                      "corrupt-state")
+        if said is None:
+            marker = _corrupt_row_marker(state_path, ticket)
+            os.makedirs(os.path.dirname(marker), exist_ok=True)
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write("corrupt-state\n")
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
+def clear_corrupt_row(state_path, ticket):
+    """The state is legal again: the row this hook set to `corrupt-state`
+    shows what the state says now (its `parked` reason, or nothing). Once,
+    best effort: the marker goes whether or not the registry answered, so an
+    offline repository is not fetched on every tool call."""
+    marker = _corrupt_row_marker(state_path, ticket)
+    if not os.path.exists(marker):
+        return
+    try:
+        os.unlink(marker)
+    except OSError:
+        return
+    try:
+        with open(state_path, encoding="utf-8") as fh:
+            parked = json.load(fh).get("parked")
+        reason = parked.get("reason") if isinstance(parked, dict) else None
+        import daw_tickets
+        daw_tickets.set_parked(daw_state.root_of(state_path), ticket, None, reason)
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
+def count_review_rounds(state_path):
+    """The post hook's count of block review rounds (#109): the sentence of
+    the park when one round too many parked the ticket, else None."""
+    try:
+        kind, ticket = daw_state.kind_of(state_path)
+        if kind != "ticket" or not os.path.isfile(state_path):
+            return None
+        root = daw_state.root_of(state_path)
+        import daw_park
+        with open(os.devnull, "w") as quiet:
+            if daw_park.record_reviews(root, ticket, err=quiet) is None:
+                return None
+        parked = daw_park.parked_of(root, ticket)
+        return (daw_park.describe(ticket, parked) + ". " + daw_park.remedy(ticket, parked)
+                if parked else None)
+    except Exception:                                         # noqa: BLE001
+        return None
 
 
 def report_post(dialect, reason):
@@ -622,7 +765,7 @@ def consume_spent_goback(repo):
     except OSError:
         return
     try:
-        with open(os.path.join(repo or ".", ".daw-state.json"), encoding="utf-8") as fh:
+        with open(daw_state.state_path(repo or "."), encoding="utf-8") as fh:
             history = (json.load(fh) or {}).get("history") or []
     except (OSError, ValueError, AttributeError):
         return
@@ -668,6 +811,115 @@ def consume_spent_proposal(repo):
             pass
 
 
+# ── Time, recorded and never judged ──────────────────────────────────────────
+#
+# What `daw report` measures as human wait is the gap between the end of the
+# agent's turn and the person's next prompt. The end is written to
+# `.daw-sessions/last-activity` by the tool's end-of-turn event where it has one
+# (`--mode stop`, idle_from "stop"), and by every post hook otherwise (idle_from
+# "last-tool", which overstates the wait by the agent's final reply). The turn
+# hook reads it and appends a `turn` record. None of this decides anything, and
+# every write is best effort: bookkeeping must never fail a hook.
+
+def _last_activity_path(repo):
+    return os.path.join(repo or ".", ".daw-sessions", "last-activity")
+
+
+def _pipeline_started(repo, state=None):
+    """Whether this project has a DAW pipeline: a state file, or a drop-in
+    install. The same test as `started` in session-boot.py. A plugin's hooks
+    load in every repository the person opens, and DAW stays read-only in one
+    with no pipeline, so the timing bookkeeping writes nothing there."""
+    root = repo or (daw_state.root_of(state) if state else ".")
+    if not state:
+        state = daw_state.state_path(root)
+    return (os.path.exists(state) or daw_state.resolve(root)[0] != "none"
+            or os.path.exists(daw_state.legacy_path(root))
+            or os.path.isdir(os.path.join(root, *daw_state.TICKETS.split("/")))
+            or os.path.isfile(os.path.join(root, ".daw", "orchestrator.md")))
+
+
+def mark_activity(repo, idle_from):
+    if not _pipeline_started(repo):
+        return
+    try:
+        path = _last_activity_path(repo)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"at": daw_receipt.now_iso(), "idle_from": idle_from}, fh)
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
+def _journal_record(state, record):
+    """Append one record to the journal through the validator's one writer,
+    which stamps `at`. Best effort."""
+    try:
+        vt = _VALIDATOR or _load_validator()
+        vt._journal_append(state, [record])
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
+def record_turn(repo, state):
+    """The person spoke: how long had the agent been idle, and since what."""
+    if not _pipeline_started(repo, state):
+        return
+    try:
+        with open(_last_activity_path(repo), encoding="utf-8") as fh:
+            last = json.load(fh)
+        since, source = last.get("at"), last.get("idle_from")
+    except Exception:                                         # noqa: BLE001
+        return
+    # Consumed: the next turn's wait starts from the next activity, never again
+    # from this one, so two prompts with nothing between them are not one wait
+    # counted twice.
+    try:
+        os.unlink(_last_activity_path(repo))
+    except OSError:
+        pass
+    if not isinstance(since, str) or source not in ("stop", "last-tool"):
+        return
+    _journal_record(state, {"record": "turn", "at": daw_receipt.now_iso(),
+                            "idle_since": since, "idle_from": source})
+
+
+def record_run_turn(repo, state):
+    """A run's prompt arrived: journal it as the run's turn, never a person's."""
+    if not _pipeline_started(repo, state):
+        return
+    try:
+        _journal_record(state, {"record": "turn", "by": "run", "at": daw_receipt.now_iso(),
+                                "ticket": daw_state.run_scope()[0]})
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
+def record_subagent(state, dialect, event_name, raw):
+    """A subagent call started or ended: journal it, by name.
+
+    The name is what the orchestrator dispatched (`subagent_type`), else the
+    call's description, else `unknown`. This never decides anything and has no
+    refusal path: whatever goes wrong, the call goes ahead untimed.
+    """
+    if not _pipeline_started(None, state):
+        return
+    try:
+        try:
+            event = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            event = {}
+        if not isinstance(event, dict):
+            event = {}
+        _, tool_input, _, _, _ = normalize(event, dialect)
+        name = tool_input.get("subagent_type") or tool_input.get("description")
+        name = name.strip() if isinstance(name, str) and name.strip() else "unknown"
+        _journal_record(state, {"record": "subagent", "name": name[:200],
+                                "event": event_name, "at": daw_receipt.now_iso()})
+    except Exception:                                         # noqa: BLE001
+        pass
+
+
 def allow(dialect):
     # Tools that read a JSON verdict want a well-formed one; the rest treat any
     # stdout on an allow as noise, so they get silence. Cursor is explicit
@@ -689,8 +941,12 @@ def main():
     # The choices come off the table itself, so the two cannot disagree: a name
     # the table does not carry is a mistake, not a quiet fall back to generic.
     ap.add_argument("--dialect", choices=tuple(DIALECTS), default="standard")
-    ap.add_argument("--mode", choices=("pre", "post", "commit", "turn"), default="pre")
-    ap.add_argument("--state", required=True)
+    ap.add_argument("--mode", choices=("pre", "post", "commit", "turn", "stop", "subagent"),
+                    default="pre")
+    ap.add_argument("--event", choices=("start", "end"), default="start",
+                    help="--mode subagent: the call is starting or has ended")
+    ap.add_argument("--state", default=None,
+                    help="the state file; omitted, daw_state.resolve finds it from --repo (#102)")
     ap.add_argument("--graph", required=True)
     ap.add_argument("--repo", default=None,
                     help="repo root; relative paths in the event resolve against it")
@@ -704,6 +960,32 @@ def main():
     ap.add_argument("--method", default=None,
                     help="the method root (.daw, or the plugin's copy); no phase writes inside it")
     args = ap.parse_args()
+    if args.state is None:
+        # Every adapter passes the repository root and lets the resolver say
+        # where the state is: the ticket's file on its branch, the CLASSIFY
+        # file, an open legacy ticket's, or none (IDLE).
+        args.state = daw_state.state_path(args.repo or daw_state.find_root() or ".")
+
+    if args.mode == "subagent":
+        # Timing, separate from the write gate: it records and always allows.
+        # There is no deny on this path, so it cannot be used to block a
+        # subagent, and it fails open on anything (see the guard at the bottom).
+        try:
+            _VALIDATOR = _load_validator()
+        except Exception:                                     # noqa: BLE001
+            _VALIDATOR = None
+        try:
+            raw = sys.stdin.read()
+        except Exception:                                     # noqa: BLE001
+            raw = ""
+        record_subagent(args.state, args.dialect, args.event, raw)
+        allow(args.dialect)
+
+    if args.mode == "stop":
+        # The agent's turn ended. Recorded, and nothing else: no verdict, no
+        # output, exit 0 whatever happens.
+        mark_activity(args.repo, "stop")
+        sys.exit(0)
 
     if args.mode == "turn":
         # The user just spoke. Two things follow from that and nothing else
@@ -712,6 +994,15 @@ def main():
         # allowed to take its next arrow. This decides nothing and prints
         # nothing: whatever a hook on this event writes to stdout is prepended
         # to the user's own message.
+        if daw_state.run_scope() is not None:
+            # A run (#110) wrote this prompt, not a person: it seals no
+            # proposal and counts no turn, so every approval that waits on a
+            # person's turn (one arrow per turn, the go-back, the commit, the
+            # merge) stays unmet until a person gives it (`daw unpark
+            # --approve`). The turn is journalled as the run's.
+            record_run_turn(args.repo, args.state)
+            sys.exit(0)
+        record_turn(args.repo, args.state)
         seal_proposal(args.repo)
         try:
             counter = os.path.join(args.repo or ".", ".daw-sessions", "turn")
@@ -730,6 +1021,9 @@ def main():
     _VALIDATOR = vt = _load_validator()
 
     if args.mode == "post":
+        # The last thing the agent did, for the human-wait measure on tools with
+        # no end-of-turn event. Before judgment, and it never fails the hook.
+        mark_activity(args.repo, "last-tool")
         # Bookkeeping before judgment: if the commit the user approved now
         # exists on HEAD — or the merge they approved is MERGED at the forge —
         # its proposal and seal are spent. This decides nothing about the state
@@ -741,11 +1035,20 @@ def main():
         # it is all there is — and saying it is still worth doing.
         _refuse = report_post if args.dialect in POST_CANNOT_BLOCK else deny
 
-        def refuse(dialect, reason):
+        _kind, _ticket = daw_state.kind_of(args.state)
+        _ticket = _ticket if _kind == "ticket" else None
+
+        def refuse(dialect, reason, corrupt=False):
             """Still refuses every time; says the whole finding only the first."""
             if already_reported(args.state, reason):
-                reason = ("DAW: .daw-state.json is still the corrupt one reported above. "
+                reason = ("DAW: the state file is still the corrupt one reported above. "
                           "STOP and wait for the user — nothing here is yours to repair.")
+                if corrupt and _ticket:
+                    reason = "%s is parked: corrupt-state. %s" % (_ticket, reason)
+            elif corrupt and _ticket:
+                # The first report only: the ticket record's row says it too,
+                # best effort, and never more than once per finding.
+                record_corrupt_row(args.state, _ticket)
             _refuse(dialect, reason)
 
         try:
@@ -754,9 +1057,20 @@ def main():
             # `{exc}.` doubled the full stop on every reason that already ended
             # in one — which is most of them, and it is the first thing a user
             # sees when the net catches something.
-            refuse(args.dialect, corrupt_state_reason(exc))
+            refuse(args.dialect, corrupt_state_reason(exc, _ticket), corrupt=True)
         if reason:
             refuse(args.dialect, reason + STOP_AND_REPORT)
+        # Legal again: a row this hook said `corrupt-state` on says the
+        # state's own `parked` again (#109, review of #149).
+        if _ticket:
+            clear_corrupt_row(args.state, _ticket)
+        # Block review rounds (#109): each new content of a failing
+        # `.daw-work/review-block-N.md` is one round, and at
+        # `limits.review-rounds` the ticket is parked. Bookkeeping: it never
+        # fails the hook, and says only a park.
+        _parked = count_review_rounds(args.state)
+        if _parked:
+            notice_post(args.dialect, "DAW: " + _parked)
         # Detection, not prevention, and deliberately not a refusal: the shell
         # bypasses the pre-write guard, and DAW cannot tell the agent's shell
         # from the user's own editing in another terminal. See
@@ -796,6 +1110,41 @@ def main():
 
     tool_name, tool_input, paths, typed_but_wrong, raw_name = normalize(event, args.dialect)
 
+    # A shell command that writes inside DAW's tickets folder (#102). The
+    # write tools are judged by decide_pre on their path; a shell has no path
+    # field, so the spellings that write a named file are read off the command.
+    # Partial, like every reading of shell, and said to be: post mode still
+    # replays the state that lands.
+    if args.mode in ("pre", "commit"):
+        _shell = tool_input.get("command")
+        if isinstance(_shell, str) and shell_writes_registry(_shell):
+            deny(args.dialect, "DAW blocked this command: it writes the ticket registry, the "
+                 "branch `daw/tickets`, which `daw new` writes and the agent never does. A "
+                 "ticket's ID and its record come from `python3 .daw/scripts/daw.py new --tier "
+                 "<TIER> --title \"<title>\"`; the branch is never checked out, moved, merged or "
+                 "force-pushed.")
+        if isinstance(_shell, str) and shell_runs_unpark(_shell):
+            deny(args.dialect, "DAW blocked this command: `daw unpark` is a person's answer to "
+                 "a parked ticket, never the agent's. Its `--approve` stands in for the user "
+                 "having seen the go-back question, and its `--answer` lifts a limit, so the "
+                 "agent that parked the ticket cannot be the one that unparks it. Say what is "
+                 "parked and why, and END YOUR TURN: the person runs `daw unpark` in their own "
+                 "terminal (or answers here, and the go-back gate takes their turn's seal).")
+        if isinstance(_shell, str) and shell_writes_ticket_folder(_shell):
+            _proof = daw_state.daw_only_reason(_shell)
+            if _proof:
+                deny(args.dialect, "DAW blocked this command: " + _proof)
+            deny(args.dialect, "DAW blocked this command: it writes inside `daw/tickets/`, the "
+                 "ticket's state, which DAW writes and the agent never edits. Move the ticket "
+                 "with `.daw/scripts/transition.py --write`.")
+        # A ticket's move by a session that is not its owner (#104): the
+        # decision is the validator's; the hook passes the event's session.
+        if isinstance(_shell, str):
+            _owner = vt.owner_refusal(args.repo or daw_state.find_root() or ".", _shell,
+                                      event.get("session_id") or event.get("sessionId"))
+            if _owner:
+                deny(args.dialect, "DAW blocked this command: " + _owner)
+
     if args.mode == "commit":
         # Anything that is not a commit or a merge is not this gate's business.
         # The matcher fires on every shell call, so silence on the rest is the
@@ -813,6 +1162,12 @@ def main():
             allow(args.dialect)
         if not _IS_COMMIT.search(command):
             allow(args.dialect)
+        # DAW's folder may ride along with the agent's commit, as DAW wrote it
+        # (#102) — and only so: a staged copy that differs from the one in the
+        # working tree is not DAW's. Held in both autonomy modes.
+        reason = staged_ticket_folder_altered(args.repo)
+        if reason:
+            deny(args.dialect, reason)
         # `minimal` was opted into with the cost stated out loud, and what it
         # removes is the asking, not the showing. A commit is local and
         # reversible, so it is not one of the acts that keep their confirmation
@@ -880,6 +1235,12 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as exc:                                  # noqa: BLE001
+        _argv = sys.argv[1:]
+        if any(a == "--mode" and _argv[i + 1:i + 2] == ["subagent"] for i, a in enumerate(_argv)) \
+                or "--mode=subagent" in _argv:
+            # The timing hook fails OPEN: it has no verdict to give, and a
+            # subagent refused over bookkeeping would be the bigger fault.
+            sys.exit(0)
         _d = "standard"
         if "--dialect" in sys.argv:
             try:

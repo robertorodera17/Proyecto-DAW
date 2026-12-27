@@ -1,0 +1,1313 @@
+#!/usr/bin/env python3
+"""Which forge a repository lives on, and what it says about pull requests.
+
+The `pr` gate and the boot's open-PR line are the two places DAW asks the forge
+rather than the disk. They used to call `gh` directly, so a repository hosted in
+Azure DevOps Repos got no verdict on every ticket. This module sits between them
+and the CLIs: it picks the provider and NORMALIZES what it answers. It decides
+nothing — the live states, the ticket-names-the-branch check and the receipt
+stay in `validate-transition.py`, so both providers share one verdict path.
+
+Providers:
+
+- `github`: `gh`, with today's argv byte for byte.
+- `azure`: `az` with the `azure-devops` extension, Azure DevOps Services only.
+
+The provider is `forge:` in `.daw/config.yml` when it is set, else the origin
+remote's host. A host this does not recognise keeps today's path, `gh`, which is
+what asked every forge before this module existed (GitHub Enterprise hosts
+included); with `forge: azure`, such a host (a mirror, a proxy) is read for the
+Azure DevOps coordinates in its path. An invalid config is no provider: nothing is asked, and no verdict.
+
+Every question has three answers, never two: the PRs, or `NO_VERDICT` when the
+CLI is missing, unauthenticated, slow, failing or answers a shape it should not.
+An error is never read as "no pull request". Read-only commands only, but for
+the one write `daw new` asks for under `tickets.id-source: issue` (#106):
+`create_issue` opens the ticket's issue or work item.
+"""
+import contextlib
+import contextvars
+import json
+import os
+import re
+import subprocess
+import sys
+from urllib.parse import unquote
+
+NO_VERDICT = object()
+TIMEOUT = 15
+STATES = ("OPEN", "MERGED", "CLOSED")
+
+# Hosts are matched whole, at the authority position of the URL, never as a
+# substring: `evil.example/dev.azure.com/...` is not Azure DevOps.
+_HTTPS = re.compile(r"^(?:https?|ssh|git)://(?:[^@/]+@)?([^/:]+)(?::\d+)?/(.*)$", re.I)
+_SCP = re.compile(r"^(?:[^@/]+@)?([^/:]+):(?!//)(.*)$")
+
+# The environment every `gh` and `az` of the question under way runs in (#111):
+# None, the process's own, unless a public question was handed `env` (a
+# worker's, from `daw_worker.forge_env`). A credential travels only there,
+# never on an argv.
+_ENV = contextvars.ContextVar("forge_env", default=None)
+
+
+@contextlib.contextmanager
+def _using(env):
+    token = _ENV.set(env)
+    try:
+        yield
+    finally:
+        _ENV.reset(token)
+
+
+def _strip_git(name):
+    return name[:-4] if name.lower().endswith(".git") else name
+
+
+def _github(path):
+    parts = [p for p in path.split("/") if p]
+    if len(parts) != 2:
+        return None
+    owner, repo = parts[0], _strip_git(parts[1])
+    if not owner or not repo:
+        return None
+    return {"provider": "github", "owner": owner, "repo": repo, "slug": "%s/%s" % (owner, repo)}
+
+
+def _azure(org, project, repo):
+    # Azure DevOps percent-encodes names in its URLs (`My%20Project`), and az
+    # wants them as written. `.git` is stripped by name, never by forbidding
+    # dots: `web.app` is a legal repository name.
+    org, project, repo = unquote(org), unquote(project), _strip_git(unquote(repo))
+    if not (org and project and repo):
+        return None
+    return {"provider": "azure", "org": org, "project": project, "repo": repo,
+            "slug": "%s/%s/%s" % (org, project, repo)}
+
+
+def _split(url):
+    """(host, path parts) of a remote URL, or None."""
+    url = (url or "").strip()
+    m = _HTTPS.match(url) or _SCP.match(url)
+    if not m:
+        return None
+    return m.group(1).lower(), [p for p in m.group(2).strip("/").split("/") if p]
+
+
+def _azure_git(org, parts):
+    """`<project>/_git/<repo>`, or `_git/<repo>` for a repository named like its
+    project (Azure DevOps leaves the project out of that URL)."""
+    if len(parts) == 3 and parts[1] == "_git":
+        return _azure(org, parts[0], parts[2])
+    if len(parts) == 2 and parts[0] == "_git":
+        return _azure(org, _strip_git(parts[1]), parts[1])
+    return None
+
+
+def parse_remote(url):
+    """The forge a remote URL names, with its slug, or None.
+
+    `{"provider": "github", "owner", "repo", "slug": "owner/repo"}` or
+    `{"provider": "azure", "org", "project", "repo", "slug": "org/project/repo"}`.
+    """
+    split = _split(url)
+    if not split:
+        return None
+    host, parts = split
+    if host == "github.com":
+        return _github("/".join(parts))
+    if host == "dev.azure.com":
+        # https://[<user>@]dev.azure.com/<org>/[<project>/]_git/<repo>
+        if len(parts) in (3, 4):
+            return _azure_git(parts[0], parts[1:])
+        return None
+    if host in ("ssh.dev.azure.com", "vs-ssh.visualstudio.com"):
+        # git@ssh.dev.azure.com:v3/<org>/<project>/<repo>
+        if len(parts) == 4 and parts[0] == "v3":
+            return _azure(parts[1], parts[2], parts[3])
+        return None
+    if host.endswith(".visualstudio.com"):
+        # https://<org>.visualstudio.com/[DefaultCollection/]<project>/_git/<repo>
+        org = host[:-len(".visualstudio.com")]
+        if not org or "." in org:
+            return None
+        if len(parts) in (3, 4) and parts[0].lower() == "defaultcollection":
+            parts = parts[1:]           # the collection the old URLs still carry
+        return _azure_git(org, parts)
+    return None
+
+
+def _azure_path(url):
+    """The Azure DevOps coordinates in the PATH of a remote whose host is not
+    Azure's (a mirror, a proxy), for `forge: azure`: the path's last parts read
+    `<org>/<project>/_git/<repo>` or `v3/<org>/<project>/<repo>`. None when
+    they do not: then there is nothing to hand to `az`."""
+    split = _split(url)
+    if not split:
+        return None
+    parts = split[1]
+    if len(parts) >= 4 and parts[-2] == "_git":
+        return _azure(parts[-4], parts[-3], parts[-1])
+    if len(parts) >= 4 and parts[-4] == "v3":
+        return _azure(parts[-3], parts[-2], parts[-1])
+    return None
+
+
+def _git(root, *args):
+    try:
+        out = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True,
+                             timeout=10, stdin=subprocess.DEVNULL)
+    except Exception:
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def _configured(root):
+    """`forge:` from `.daw/config.yml`: a name, None when unset, or NO_VERDICT
+    when the file is invalid or its reader cannot be loaded."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import daw_config
+    except ImportError:
+        return NO_VERDICT
+    try:
+        return daw_config.forge(root)
+    except daw_config.Invalid:
+        return NO_VERDICT
+
+
+def resolve(root):
+    """`github`, `azure`, or None: the configured forge first, then the origin
+    remote's host. None (no remote, an unknown host, an invalid config) is no
+    provider, which is not a verdict."""
+    chosen = _configured(root)
+    if chosen is NO_VERDICT:
+        return None
+    if chosen:
+        return chosen
+    remote = parse_remote(_git(root, "remote", "get-url", "origin"))
+    return remote["provider"] if remote else None
+
+
+def _target(root):
+    """(provider, remote) the questions go to, or None when nothing may be asked.
+
+    Unlike `resolve`, an unknown host goes to `gh`: that is the path every
+    remote took before this module, and GitHub Enterprise hosts live there.
+    """
+    chosen = _configured(root)
+    if chosen is NO_VERDICT:
+        return None
+    url = _git(root, "remote", "get-url", "origin")
+    remote = parse_remote(url)
+    if not chosen:
+        chosen = remote["provider"] if remote else "github"
+    elif chosen == "azure" and remote is None:
+        # A host that is not Azure's: its path may still carry the coordinates.
+        remote = _azure_path(url)
+    return chosen, remote
+
+
+# ── github ───────────────────────────────────────────────────────────────────
+
+def _run(argv, root, timeout):
+    """The finished process, or None when it could not run or finish."""
+    try:
+        # An argv list, never a shell; every value is checked before it gets here.
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        return subprocess.run(argv, cwd=root, capture_output=True, text=True,
+                              timeout=timeout, stdin=subprocess.DEVNULL, env=_ENV.get())
+    except Exception:
+        return None
+
+
+def _json(out, empty="null"):
+    """The parsed stdout, or NO_VERDICT. `empty` is what an empty stdout reads
+    as: gh's callers always read it as `[]` / `{}`, and keep doing so."""
+    if out is None or out.returncode != 0:
+        return NO_VERDICT
+    try:
+        return json.loads(out.stdout or empty)
+    except ValueError:
+        return NO_VERDICT
+
+
+def _gh_state(raw):
+    state = str(raw or "").upper()
+    return state if state in STATES else None
+
+
+def _gh_list(root, branch):
+    # `gh pr list --head`, never `gh pr view <branch>`: `view` takes a number, a
+    # URL or a branch, so a branch named `123` resolved to PR #123, whatever it was.
+    prs = _json(_run(["gh", "pr", "list", "--head", branch, "--state", "all",
+                      "--json", "number,state"], root, TIMEOUT), "[]")
+    if prs is NO_VERDICT or not isinstance(prs, list) or \
+            not all(isinstance(p, dict) for p in prs):
+        return NO_VERDICT
+    return [{"number": p.get("number"), "state": _gh_state(p.get("state")), "head": branch}
+            for p in prs]
+
+
+def _gh_view(root, number):
+    # The receipt's number, checked as az's is: `gh pr view` also takes a URL
+    # or a branch, and a value starting with `-` would read as a flag. ASCII
+    # only: `isdigit()` alone says yes to `²` or an Arabic-Indic digit.
+    if not (str(number).isascii() and str(number).isdigit()):
+        return NO_VERDICT
+    pr = _json(_run(["gh", "pr", "view", str(number), "--json", "state,headRefName"],
+                    root, TIMEOUT), "{}")
+    if not isinstance(pr, dict) or not pr.get("state") or not pr.get("headRefName"):
+        return NO_VERDICT               # not the shape `gh pr view` answers with
+    return {"number": number, "state": _gh_state(pr.get("state")),
+            "head": str(pr.get("headRefName"))}
+
+
+def _gh_mine(root, limit, timeout):
+    try:
+        out = subprocess.run(["gh", "pr", "list", "--author", "@me", "--state", "open",
+                              # Explicit, because gh's default page size is its
+                              # business and not ours. The count the boot prints is
+                              # what the user acts on, so it has to be a count of
+                              # the same thing every time.
+                              "--limit", str(limit),
+                              "--json", "number,title,headRefName,reviewDecision,updatedAt"],
+                             cwd=root, capture_output=True, text=True, timeout=timeout,
+                             stdin=subprocess.DEVNULL, env=_ENV.get())
+    except FileNotFoundError:
+        return None, "`gh` is not installed."
+    except subprocess.TimeoutExpired:
+        return None, f"the forge did not answer in {timeout}s."
+    except Exception as exc:
+        # A locale that cannot decode the output, a permission error on the
+        # executable: not a timeout, which is a statement about the network.
+        return None, f"{type(exc).__name__} while running gh."
+    if out.returncode != 0:
+        why = (out.stderr or "").strip().splitlines()
+        return None, why[0][:120] if why else f"gh exited {out.returncode}"
+    try:
+        prs = json.loads(out.stdout or "[]")
+    except ValueError:
+        return None, "gh returned something unparseable."
+    if not isinstance(prs, list):
+        return None, "gh returned something that is not a list of pull requests."
+    return [p for p in prs if isinstance(p, dict)], None
+
+
+# ── azure ────────────────────────────────────────────────────────────────────
+
+def _az_org(remote):
+    return "https://dev.azure.com/%s" % remote["org"]
+
+
+def _az_safe(*values):
+    """Every value reaches `az` as its own argv element, never through a shell;
+    one that starts with `-` would still be read as a flag, so it is refused."""
+    return all(isinstance(v, str) and v and not v.startswith("-") for v in values)
+
+
+def _az_head(ref):
+    ref = str(ref or "")
+    return ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+
+
+def _az_state(pr):
+    """`active` → OPEN; `completed` with a merge that succeeded → MERGED;
+    `abandoned` → CLOSED. Any other combination is unknown (None), which the
+    gate reads as no verdict, never as closed."""
+    status = str(pr.get("status") or "").lower()
+    if status == "active":
+        return "OPEN"
+    if status == "abandoned":
+        return "CLOSED"
+    if status == "completed" and str(pr.get("mergeStatus") or "").lower() == "succeeded":
+        return "MERGED"
+    return None
+
+
+def _az_pr(pr):
+    """A normalized PR, or None when `pr` is not the shape `az` answers with."""
+    if not isinstance(pr, dict) or not isinstance(pr.get("pullRequestId"), int) \
+            or not pr.get("status") or not pr.get("sourceRefName"):
+        return None
+    return {"number": pr["pullRequestId"], "state": _az_state(pr),
+            "head": _az_head(pr.get("sourceRefName"))}
+
+
+def _az_list(root, remote, branch):
+    if not remote or remote.get("provider") != "azure":
+        return NO_VERDICT                # `forge: azure` on a remote that is not Azure's
+    if not _az_safe(remote["org"], remote["project"], remote["repo"], branch):
+        return NO_VERDICT
+    # `--detect false`: az never infers an organisation from the cwd's config.
+    prs = _json(_run(["az", "repos", "pr", "list", "--org", _az_org(remote),
+                      "--project", remote["project"], "--repository", remote["repo"],
+                      "--source-branch", "refs/heads/" + branch, "--status", "all",
+                      "--top", "100", "--detect", "false", "-o", "json"], root, TIMEOUT))
+    if not isinstance(prs, list):
+        return NO_VERDICT
+    out = [_az_pr(p) for p in prs]
+    if any(p is None for p in out):
+        return NO_VERDICT
+    return out
+
+
+def _az_view(root, remote, number):
+    if not remote or remote.get("provider") != "azure":
+        return NO_VERDICT
+    number = str(number)
+    if not (number.isascii() and number.isdigit()) or not _az_safe(remote["org"]):
+        return NO_VERDICT
+    pr = _json(_run(["az", "repos", "pr", "show", "--id", number, "--org", _az_org(remote),
+                     "--detect", "false", "-o", "json"], root, TIMEOUT))
+    out = _az_pr(pr)
+    if out is None:
+        return NO_VERDICT
+    # An id is unique across the organisation, not the repository: a PR of
+    # another repository is not this one's, as `gh pr view` would not find it.
+    # Two projects of one organisation may each hold a repository of the same
+    # name, so the project is compared too.
+    repo = pr.get("repository") if isinstance(pr.get("repository"), dict) else {}
+    name = repo.get("name")
+    if name is not None and str(name).lower() != remote["repo"].lower():
+        return NO_VERDICT
+    project = repo.get("project").get("name") if isinstance(repo.get("project"), dict) else None
+    if project is not None and str(project).lower() != remote["project"].lower():
+        return NO_VERDICT
+    return out
+
+
+def _az_call(argv, root, timeout):
+    """`(stdout, None)`, or `(None, why)` naming `az` and the way it failed:
+    a missing CLI, a timeout and a refusal are different sentences."""
+    try:
+        # An argv list, never a shell; every value is checked before it gets here.
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+        out = subprocess.run(argv, cwd=root, capture_output=True, text=True,
+                             timeout=timeout, stdin=subprocess.DEVNULL, env=_ENV.get())
+    except FileNotFoundError:
+        return None, "`az` is not installed."
+    except subprocess.TimeoutExpired:
+        return None, f"the forge did not answer in {timeout}s."
+    except Exception as exc:
+        return None, f"{type(exc).__name__} while running az."
+    if out.returncode != 0:
+        # The first line, cut short, as for gh. A PAT lives in the environment
+        # `az` reads, never in anything DAW passes, prints or logs.
+        why = (out.stderr or "").strip().splitlines()
+        return None, "az: " + (why[0][:120] if why else f"exited {out.returncode}")
+    return out.stdout, None
+
+
+def _az_review(reviewers):
+    """gh's `reviewDecision`, from the votes: a rejection or a wait (≤ −5) asks
+    for changes; every required reviewer approving (≥ 5), with at least one
+    approval, is approved; anything else has no decision yet."""
+    votes = [r for r in reviewers if isinstance(r, dict) and isinstance(r.get("vote"), int)] \
+        if isinstance(reviewers, list) else []
+    if any(r["vote"] <= -5 for r in votes):
+        return "CHANGES_REQUESTED"
+    if any(r["vote"] >= 5 for r in votes) and \
+            all(r["vote"] >= 5 for r in votes if r.get("isRequired")):
+        return "APPROVED"
+    return None
+
+
+def _az_mine(root, remote, limit, timeout):
+    if not remote or remote.get("provider") != "azure":
+        return None, ("`forge: azure` is set in .daw/config.yml and the origin remote names no "
+                      "Azure DevOps repository (its path ends in neither "
+                      "`<org>/<project>/_git/<repo>` nor `v3/<org>/<project>/<repo>`).")
+    if not _az_safe(remote["org"], remote["project"], remote["repo"]):
+        return None, "the origin remote names an Azure DevOps repository az is not given."
+    # "Me" for az is the signed-in account. A PAT-only setup has none, and that
+    # is a reason to say so, not an empty list.
+    me, why = _az_call(["az", "account", "show", "--query", "user.name", "-o", "tsv"],
+                       root, timeout)
+    if why:
+        return None, "az could not say who you are (`az account show`): " + why
+    me = (me or "").strip()
+    if not _az_safe(me):
+        return None, "az could not say who you are (`az account show` named no user)."
+    out, why = _az_call(["az", "repos", "pr", "list", "--org", _az_org(remote),
+                         "--project", remote["project"], "--repository", remote["repo"],
+                         "--creator", me, "--status", "active", "--top", str(limit),
+                         "--detect", "false", "-o", "json"], root, timeout)
+    if why:
+        return None, why
+    try:
+        prs = json.loads(out or "[]")
+    except ValueError:
+        return None, "az returned something unparseable."
+    if not isinstance(prs, list):
+        return None, "az returned something that is not a list of pull requests."
+    mine = []
+    for pr in prs:
+        norm = _az_pr(pr)
+        if norm is None:
+            # Dropping it would print a count that is not the count of open PRs.
+            return None, "az returned a pull request of a shape it should not."
+        mine.append({"number": norm["number"], "title": pr.get("title"),
+                     "headRefName": norm["head"],
+                     "reviewDecision": _az_review(pr.get("reviewers"))})
+    return mine, None
+
+
+# ── the questions ────────────────────────────────────────────────────────────
+
+def pr_list_by_head(root, branch, env=None):
+    """The PRs whose source branch is `branch`, any state, as
+    `[{"number", "state": OPEN|MERGED|CLOSED|None, "head"}]`, or NO_VERDICT."""
+    with _using(env):
+        target = _target(root)
+        if target is None:
+            return NO_VERDICT
+        provider, remote = target
+        if provider == "azure":
+            return _az_list(root, remote, branch)
+        return _gh_list(root, branch)
+
+
+def pr_view(root, number, env=None):
+    """PR `number` as `{"number", "state", "head"}`, or NO_VERDICT."""
+    with _using(env):
+        target = _target(root)
+        if target is None:
+            return NO_VERDICT
+        provider, remote = target
+        if provider == "azure":
+            return _az_view(root, remote, number)
+        return _gh_view(root, number)
+
+
+# ── a file of another repository (#100) ──────────────────────────────────────
+#
+# The workspace's `.daw/config.yml` is read from the forge, at the commit the
+# default branch points at. Three answers again: `{"text", "sha"}`, with
+# `text: None` only when the forge says the file is not there (gh's `HTTP 404`,
+# az's `TF401174`), or NO_VERDICT for anything else. A failure is never read as
+# an empty file: an empty organization level would drop every rule it sets.
+
+_PATH = re.compile(r"^[A-Za-z0-9._/-]+$")
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+# A GitHub owner or repository name: no `/`, no leading `-` or `.`, so no `..`.
+_GH_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# A GitHub repository name, which may start with `.` (`.github`), never `-`,
+# and is never `.` or `..`: a name the forge lists is one it can be asked for.
+_GH_REPO = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*$")
+
+
+def _gh_repo_ok(name):
+    return bool(_GH_REPO.match(name)) and name not in (".", "..")
+
+
+def _gh_slug_ok(slug):
+    """True for an `owner/repo` gh may be given: the owner as `_GH_PART`, the
+    repository as GitHub names it, `.github` included."""
+    parts = slug.split("/") if isinstance(slug, str) else []
+    return (len(parts) == 2 and bool(_GH_PART.match(parts[0])) and ".." not in parts[0]
+            and _gh_repo_ok(parts[1]))
+# Far above any config file; a file past it is not one (`daw_config.MAX_BYTES`).
+MAX_FILE_BYTES = 64 * 1024
+
+
+def _safe_path(path):
+    return (isinstance(path, str) and bool(_PATH.match(path)) and not path.startswith(("-", "/"))
+            and ".." not in path.split("/"))
+
+
+def _gh_api(argv, cwd):
+    """`(stdout, None)`, `(None, "absent")` on gh's HTTP 404, or `(None, why)`."""
+    out = _run(["gh", "api", *argv], cwd, TIMEOUT)
+    if out is None:
+        return None, "gh could not run or did not answer in %ss" % TIMEOUT
+    if out.returncode != 0:
+        err = out.stderr or ""
+        if "HTTP 404" in err:
+            return None, "absent"
+        why = err.strip().splitlines()
+        return None, "gh: " + (why[0][:120] if why else "exited %d" % out.returncode)
+    return out.stdout, None
+
+
+def _gh_head(slug, cwd, why=None):
+    """`{"sha", "branch"}` of the default branch GitHub names, or NO_VERDICT
+    (the reason appended to `why`). The branch is the forge's, never `main`."""
+    if not _gh_slug_ok(slug):
+        return _say(why, "`%s` is not owner/repo" % slug)
+    raw, err = _gh_api(["repos/%s" % slug], cwd)
+    try:
+        branch = json.loads(raw).get("default_branch") if raw is not None else None
+    except (ValueError, AttributeError):
+        branch = None
+    if not (isinstance(branch, str) and branch and _az_safe(branch)
+            and re.match(r"^[A-Za-z0-9._/-]+$", branch)):
+        return _say(why, "%s: gh named no default branch (%s)"
+                    % (slug, "not found" if err == "absent" else err or "malformed answer"))
+    raw, err = _gh_api(["repos/%s/commits/%s" % (slug, branch), "--jq", ".sha"], cwd)
+    sha = (raw or "").strip()
+    if not _SHA.match(sha):
+        return _say(why, "%s: gh named no head commit of `%s` (%s)"
+                    % (slug, branch, err or "malformed answer"))
+    return {"sha": sha, "branch": branch}
+
+
+def _gh_file(slug, path, cwd):
+    head = _gh_head(slug, cwd)
+    if head is NO_VERDICT:
+        return NO_VERDICT
+    sha = head["sha"]
+    raw, why = _gh_api(["repos/%s/contents/%s?ref=%s" % (slug, path, sha)], cwd)
+    if why == "absent":
+        return {"text": None, "sha": sha}
+    if raw is None:
+        return NO_VERDICT
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return NO_VERDICT
+    if not isinstance(data, dict) or data.get("type") != "file" \
+            or data.get("encoding") != "base64" or not isinstance(data.get("content"), str):
+        return NO_VERDICT
+    return _decoded(data["content"], sha)
+
+
+def _decoded(content, sha):
+    import base64
+    import binascii
+    try:
+        blob = base64.b64decode(content.encode("ascii"), validate=False)
+        if len(blob) > MAX_FILE_BYTES:
+            return NO_VERDICT
+        return {"text": blob.decode("utf-8"), "sha": sha}
+    except (ValueError, binascii.Error, UnicodeError):
+        return NO_VERDICT
+
+
+def _az_file(slug, path, cwd):
+    parts = slug.split("/")
+    if len(parts) != 3 or not _az_safe(*parts):
+        return NO_VERDICT
+    org, project, repo = parts
+    remote = {"org": org}
+    common = ["--org", _az_org(remote), "--detect", "false", "-o", "json"]
+    branch = _az_default_branch(project, repo, common, cwd)
+    if branch is NO_VERDICT:
+        return NO_VERDICT
+    out, why = _az_call(["az", "devops", "invoke", "--area", "git", "--resource", "items",
+                         "--route-parameters", "project=%s" % project, "repositoryId=%s" % repo,
+                         "--query-parameters", "path=/%s" % path,
+                         "versionDescriptor.version=%s" % branch,
+                         "versionDescriptor.versionType=branch", "includeContent=true",
+                         *common], cwd, TIMEOUT)
+    if why is not None:
+        if "TF401174" in why:
+            # The item is not there; the commit it is absent at is the branch's.
+            return _az_absent(project, repo, branch, common, cwd)
+        return NO_VERDICT
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return NO_VERDICT
+    if not isinstance(data, dict) or not isinstance(data.get("content"), str) \
+            or not _SHA.match(str(data.get("commitId") or "")):
+        return NO_VERDICT
+    if len(data["content"].encode("utf-8")) > MAX_FILE_BYTES:
+        return NO_VERDICT
+    return {"text": data["content"], "sha": data["commitId"]}
+
+
+def _az_default_branch(project, repo, common, cwd, why=None):
+    """The default branch `az repos show` names, or NO_VERDICT (the reason
+    appended to `why`). The branch is the forge's, never a guessed `main`."""
+    out, err = _az_call(["az", "repos", "show", "--repository", repo, "--project", project,
+                         *common], cwd, TIMEOUT)
+    try:
+        branch = _az_head(json.loads(out).get("defaultBranch")) if err is None else None
+    except (ValueError, AttributeError, TypeError):
+        branch = None
+    if not (branch and _az_safe(branch)):
+        return _say(why, "%s/%s: az named no default branch (%s)"
+                    % (project, repo, err or "malformed answer"))
+    return branch
+
+
+def _az_ref(project, repo, branch, common, cwd, why=None):
+    """The commit `refs/heads/<branch>` points at, or NO_VERDICT."""
+    out, err = _az_call(["az", "repos", "ref", "list", "--repository", repo,
+                         "--project", project, "--filter", "heads/%s" % branch, *common],
+                        cwd, TIMEOUT)
+    try:
+        refs = json.loads(out) if err is None else None
+    except ValueError:
+        refs = None
+    if not isinstance(refs, list):
+        return _say(why, "%s/%s: az named no head of `%s` (%s)"
+                    % (project, repo, branch, err or "malformed answer"))
+    for ref in refs:
+        if isinstance(ref, dict) and ref.get("name") == "refs/heads/%s" % branch \
+                and _SHA.match(str(ref.get("objectId") or "")):
+            return ref["objectId"]
+    return _say(why, "%s/%s: az named no head of `%s`" % (project, repo, branch))
+
+
+def _az_absent(project, repo, branch, common, cwd):
+    """`text: None` at the branch's commit, or NO_VERDICT when it cannot be named."""
+    sha = _az_ref(project, repo, branch, common, cwd)
+    if sha is NO_VERDICT:
+        return NO_VERDICT
+    return {"text": None, "sha": sha}
+
+
+def file_at_default(slug, path, cwd=None, env=None):
+    """The text of `path` in repository `slug` at its default branch, and the
+    commit it was read at: `{"text": str|None, "sha"}`, or NO_VERDICT.
+
+    `slug` is the forge's own form: `owner/repo` is GitHub (`gh api`),
+    `org/project/repo` is Azure DevOps (`az`). `text` is None only when the
+    forge says the file is absent at that commit; a missing or failing CLI, a
+    timeout, a malformed answer or a slug of another shape is NO_VERDICT.
+    """
+    with _using(env):
+        if not isinstance(slug, str) or not _safe_path(path):
+            return NO_VERDICT
+        cwd = cwd or os.getcwd()
+        n = len(slug.split("/"))
+        if n == 2:
+            return _gh_file(slug, path, cwd)
+        if n == 3:
+            return _az_file(slug, path, cwd)
+        return NO_VERDICT
+
+
+# A commit the forge says it does not have (#105): an answer, not a failure.
+# `daw verify` names the SHA a ticket recorded for its workspace, and a forge
+# that answers "no such commit" says the record names nothing real; one that
+# cannot be asked says nothing, which is NO_VERDICT.
+NO_COMMIT = object()
+
+
+def _gh_file_at(slug, path, sha, cwd):
+    if not _gh_slug_ok(slug):
+        return NO_VERDICT
+    # GitHub answers 404 both for a commit it lacks and for a repository the
+    # token cannot see (a private workspace under `github.token`): only once
+    # the repository answers does a 404 on the commit mean "no such commit".
+    raw, why = _gh_api(["repos/%s" % slug], cwd)
+    if raw is None:
+        return NO_VERDICT
+    raw, why = _gh_api(["repos/%s/commits/%s" % (slug, sha), "--jq", ".sha"], cwd)
+    if why == "absent" or (why and "HTTP 422" in why):
+        return NO_COMMIT
+    if raw is None or raw.strip() != sha:
+        return NO_VERDICT
+    raw, why = _gh_api(["repos/%s/contents/%s?ref=%s" % (slug, path, sha)], cwd)
+    if why == "absent":
+        return {"text": None, "sha": sha}
+    if raw is None:
+        return NO_VERDICT
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return NO_VERDICT
+    if not isinstance(data, dict) or data.get("type") != "file" \
+            or data.get("encoding") != "base64" or not isinstance(data.get("content"), str):
+        return NO_VERDICT
+    return _decoded(data["content"], sha)
+
+
+def _az_file_at(slug, path, sha, cwd):
+    parts = slug.split("/")
+    if len(parts) != 3 or not _az_safe(*parts):
+        return NO_VERDICT
+    org, project, repo = parts
+    common = ["--org", _az_org({"org": org}), "--detect", "false", "-o", "json"]
+    out, why = _az_call(["az", "devops", "invoke", "--area", "git", "--resource", "items",
+                         "--route-parameters", "project=%s" % project, "repositoryId=%s" % repo,
+                         "--query-parameters", "path=/%s" % path,
+                         "versionDescriptor.version=%s" % sha,
+                         "versionDescriptor.versionType=commit", "includeContent=true",
+                         *common], cwd, TIMEOUT)
+    if why is not None:
+        if "TF401175" in why:
+            return NO_COMMIT            # the version (this commit) cannot be resolved
+        if "TF401174" in why:
+            return {"text": None, "sha": sha}
+        return NO_VERDICT
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return NO_VERDICT
+    if not isinstance(data, dict) or not isinstance(data.get("content"), str) \
+            or str(data.get("commitId") or "") != sha:
+        return NO_VERDICT
+    if len(data["content"].encode("utf-8")) > MAX_FILE_BYTES:
+        return NO_VERDICT
+    return {"text": data["content"], "sha": sha}
+
+
+def file_at_commit(slug, path, sha, cwd=None, env=None):
+    """The text of `path` in repository `slug` at commit `sha`:
+    `{"text": str|None, "sha"}`, NO_COMMIT when the forge says the commit is
+    not there, or NO_VERDICT.
+
+    The same three answers as `file_at_default`, asked at a commit rather than
+    the default branch, and one more: `text` is None only when the forge says
+    the file is absent at that commit. `sha` is 40 hex characters and `path`
+    passes `_safe_path`, or nothing is asked.
+    """
+    with _using(env):
+        if not isinstance(slug, str) or not _safe_path(path) \
+                or not isinstance(sha, str) or not _SHA.match(sha):
+            return NO_VERDICT
+        cwd = cwd or os.getcwd()
+        n = len(slug.split("/"))
+        if n == 2:
+            return _gh_file_at(slug, path, sha, cwd)
+        if n == 3:
+            return _az_file_at(slug, path, sha, cwd)
+        return NO_VERDICT
+
+
+# ── a merged pull request of another repository (#107) ───────────────────────
+#
+# A family's part is `done` only once the forge says a pull request whose
+# branch names the ticket merged in that part's repository. Three answers: its
+# number, None when the forge answered and none did, or NO_VERDICT (the CLI's
+# reason appended to `why`). A failure is never read as "none".
+
+_TICKET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# Listing up to 1000 merged pull requests takes longer than a single read.
+MERGED_TIMEOUT = 60
+
+
+def _say(why, reason):
+    if why is not None:
+        why.append(reason)
+    return NO_VERDICT
+
+
+def _slug_ok(slug):
+    parts = slug.split("/") if isinstance(slug, str) else []
+    return len(parts) in (2, 3) and all(_GH_PART.match(p) and ".." not in p for p in parts)
+
+
+def _names(ticket, head):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import daw_branch
+    return daw_branch.ticket_names_branch(ticket, head)
+
+
+def _gh_merged_page(slug, ticket, narrowing, cwd, why):
+    out, err = _gh_call(["gh", "pr", "list", "--repo", slug, "--state", "merged", *narrowing,
+                         "--json", "number,headRefName,state"], cwd, MERGED_TIMEOUT)
+    if err:
+        return _say(why, err)
+    try:
+        prs = json.loads(out or "[]")
+    except ValueError:
+        return _say(why, "gh answered something that is not JSON.")
+    if not isinstance(prs, list) or not all(isinstance(p, dict) for p in prs):
+        return _say(why, "gh answered something that is not a list of pull requests.")
+    for pr in prs:
+        if str(pr.get("state") or "").upper() == "MERGED" \
+                and _names(ticket, pr.get("headRefName")):
+            if not isinstance(pr.get("number"), int):
+                return _say(why, "gh answered a pull request with no number.")
+            return pr["number"]
+    return None
+
+
+def _gh_merged_for(slug, ticket, cwd, why):
+    # Narrowed by `head:` first; GitHub does not promise that `head:` matches a
+    # prefix of the branch, so a search that finds none is asked once more over
+    # the last 1000 merged pull requests. The matcher has the last word.
+    got = _gh_merged_page(slug, ticket, ["--search", "head:%s" % ticket, "--limit", "100"],
+                          cwd, why)
+    if got is not None:
+        return got
+    return _gh_merged_page(slug, ticket, ["--limit", "1000"], cwd, why)
+
+
+def _az_merged_for(slug, ticket, cwd, why):
+    # `--source-branch` matches a whole ref, never a prefix, so the completed
+    # pull requests are listed and filtered here: a merge that succeeded, from
+    # a branch the matcher says names the ticket.
+    org, project, repo = slug.split("/")
+    if not _az_safe(org, project, repo, ticket):
+        return _say(why, "`%s` cannot be handed to az" % slug)
+    out, err = _az_call(["az", "repos", "pr", "list", "--org", _az_org({"org": org}),
+                         "--project", project, "--repository", repo, "--status", "completed",
+                         "--top", "1000", "--detect", "false", "-o", "json"], cwd,
+                        MERGED_TIMEOUT)
+    if err:
+        return _say(why, err)
+    try:
+        prs = json.loads(out or "")
+    except ValueError:
+        return _say(why, "az answered something that is not JSON.")
+    if not isinstance(prs, list):
+        return _say(why, "az answered something that is not a list of pull requests.")
+    for pr in prs:
+        norm = _az_pr(pr)
+        if norm is None:
+            return _say(why, "az answered a pull request of a shape it should not.")
+        if norm["state"] == "MERGED" and _names(ticket, norm["head"]):
+            return norm["number"]
+    return None
+
+
+def merged_pr_for(slug, ticket, cwd=None, why=None):
+    """The number of a merged pull request in repository `slug` whose branch
+    names `ticket` (`daw_branch.ticket_names_branch`), None when the forge
+    says there is none, or NO_VERDICT, with the reason appended to `why`.
+
+    `slug` picks the forge, as `file_at_default` does: `owner/repo` is GitHub
+    (`gh pr list --repo`), `org/project/repo` is Azure DevOps (`az repos pr
+    list`)."""
+    if not _slug_ok(slug):
+        return _say(why, "`%s` is not owner/repo or org/project/repo" % (slug,))
+    if not (isinstance(ticket, str) and _TICKET.match(ticket)):
+        return _say(why, "`%s` is not a ticket ID" % (ticket,))
+    cwd = cwd or os.getcwd()
+    if len(slug.split("/")) == 2:
+        return _gh_merged_for(slug, ticket, cwd, why)
+    return _az_merged_for(slug, ticket, cwd, why)
+
+
+# ── a repository's head, the repositories of an owner, a whole tree (#90) ────
+#
+# The family's reads (`family_impact`, `family_catalog --sweep`) ask these, on
+# GitHub and on Azure DevOps alike, by the slug's shape as `file_at_default`
+# does. Each answers a value or NO_VERDICT, with the reason appended to `why`:
+# a failure is never an empty list, an empty tree or a guessed `main`.
+
+# Listing an organisation and downloading a tree take longer than one read.
+LIST_TIMEOUT = 300
+TREE_TIMEOUT = 300
+# The declared uncompressed size past which an archive is refused unread.
+MAX_TREE_BYTES = 2 * 1024 ** 3
+ESCAPE = "the archive tried to write outside the sweep"
+
+
+def _az_slug(slug):
+    """(org, project, repo) of an `org/project/repo` slug az may be given, or None.
+    Azure DevOps names may hold spaces (`My Project`), as `file_at_default` takes."""
+    parts = slug.split("/") if isinstance(slug, str) else []
+    if len(parts) != 3 or not _az_safe(*parts) or any(p in (".", "..") for p in parts):
+        return None
+    return tuple(parts)
+
+
+def _shape(slug):
+    """2 for an `owner/repo` gh may be given, 3 for an `org/project/repo` az
+    may be given, None for anything else: nothing is asked."""
+    parts = slug.split("/") if isinstance(slug, str) else []
+    if _gh_slug_ok(slug):
+        return 2
+    if _az_slug(slug) is not None:
+        return 3
+    return None
+
+
+def head_at_default(slug, cwd=None, env=None, why=None):
+    """`{"sha": <40 hex>, "branch": <default branch>}` of repository `slug`,
+    or NO_VERDICT. `owner/repo` is GitHub, `org/project/repo` Azure DevOps;
+    the branch is whatever the forge names as its default."""
+    with _using(env):
+        shape = _shape(slug)
+        if shape is None:
+            return _say(why, "`%s` is not owner/repo or org/project/repo" % (slug,))
+        cwd = cwd or os.getcwd()
+        if shape == 2:
+            return _gh_head(slug, cwd, why)
+        org, project, repo = _az_slug(slug)
+        common = ["--org", _az_org({"org": org}), "--detect", "false", "-o", "json"]
+        branch = _az_default_branch(project, repo, common, cwd, why)
+        if branch is NO_VERDICT:
+            return NO_VERDICT
+        sha = _az_ref(project, repo, branch, common, cwd, why)
+        if sha is NO_VERDICT:
+            return NO_VERDICT
+        return {"sha": sha, "branch": branch}
+
+
+def _gh_repos(owner, cwd, why):
+    if not _GH_PART.match(owner):
+        return _say(why, "`%s` is not a GitHub organisation or user" % owner)
+    out, err = _gh_call(["gh", "api", "orgs/%s/repos" % owner, "--paginate",
+                         "--jq", ".[].name"], cwd, LIST_TIMEOUT)
+    if err:
+        out, err = _gh_call(["gh", "api", "users/%s/repos" % owner, "--paginate",
+                             "--jq", ".[].name"], cwd, LIST_TIMEOUT)
+    if err:
+        return _say(why, "gh could not list %s's repositories (%s)" % (owner, err))
+    names = [n.strip() for n in (out or "").splitlines() if n.strip()]
+    if not all(_gh_repo_ok(n) for n in names):
+        return _say(why, "gh listed %s's repositories in a shape it should not" % owner)
+    return sorted(set(names))
+
+
+def _az_repos(org, project, cwd, why):
+    if not _az_safe(org, project):
+        return _say(why, "`%s/%s` cannot be handed to az" % (org, project))
+    out, err = _az_call(["az", "repos", "list", "--project", project,
+                         "--org", _az_org({"org": org}),
+                         "--detect", "false", "-o", "json"], cwd, LIST_TIMEOUT)
+    if err:
+        return _say(why, "az could not list %s/%s's repositories (%s)" % (org, project, err))
+    try:
+        repos = json.loads(out or "")
+    except ValueError:
+        return _say(why, "az listed %s/%s's repositories as something that is not JSON"
+                    % (org, project))
+    if not isinstance(repos, list):
+        return _say(why, "az listed %s/%s's repositories as something that is not a list"
+                    % (org, project))
+    names = []
+    for repo in repos:
+        name = repo.get("name") if isinstance(repo, dict) else None
+        if not (isinstance(name, str) and name.strip()):
+            # Dropping it would sweep a smaller project in green.
+            return _say(why, "az listed a repository of %s/%s with no name" % (org, project))
+        # A disabled repository cannot be read, so it is no member of the
+        # sweep: listed, it came back as an outage that is not one.
+        if repo.get("isDisabled") is True:
+            continue
+        names.append(name)
+    return sorted(set(names))
+
+
+def repos_of(owner, cwd=None, env=None, why=None):
+    """The sorted names of every repository of `owner`, or NO_VERDICT.
+
+    `owner` is a GitHub organisation or user (`acme`), or an Azure DevOps
+    `org/project`. A malformed answer, or an entry with no name, is
+    NO_VERDICT, never a shorter list."""
+    with _using(env):
+        cwd = cwd or os.getcwd()
+        parts = owner.split("/") if isinstance(owner, str) else []
+        if len(parts) == 1 and parts[0]:
+            return _gh_repos(parts[0], cwd, why)
+        if len(parts) == 2:
+            return _az_repos(parts[0], parts[1], cwd, why)
+        return _say(why, "`%s` is neither a GitHub owner nor an Azure DevOps org/project"
+                    % (owner,))
+
+
+def _inside(root, name):
+    """Whether archive member `name`, unpacked under `root`, stays there.
+    An absolute name, a `..` or a symlinked directory all resolve outside."""
+    target = os.path.realpath(os.path.join(root, name))
+    return target == root or target.startswith(root + os.sep)
+
+
+def _copy(src, target, budget):
+    """Copy `src` to `target`, refusing to write past `budget` bytes. The bytes
+    written, or None past the budget."""
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    written = 0
+    with open(target, "wb") as fh:
+        while True:
+            chunk = src.read(1 << 20)
+            if not chunk:
+                return written
+            written += len(chunk)
+            if written > budget:
+                return None
+            fh.write(chunk)
+
+
+def _untar(path, dest, why):
+    import tarfile
+    root = os.path.realpath(dest)
+    with tarfile.open(path, mode="r:*") as tf:
+        members = tf.getmembers()
+        if sum(m.size for m in members if m.isfile()) > MAX_TREE_BYTES:
+            return _say(why, "the archive declares more than %d bytes" % MAX_TREE_BYTES)
+        keep = []
+        for m in members:
+            if not _inside(root, m.name):
+                return _say(why, ESCAPE)
+            if m.issym() or m.islnk():
+                continue
+            if m.isdir() or m.isfile():
+                keep.append(m)
+        budget = MAX_TREE_BYTES
+        for m in keep:
+            target = os.path.join(root, m.name)
+            if m.isdir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            got = _copy(tf.extractfile(m), target, budget)
+            if got is None:
+                return _say(why, "the archive unpacks past %d bytes" % MAX_TREE_BYTES)
+            budget -= got
+    tops = [d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))]
+    if len(tops) != 1:
+        return _say(why, "the tarball did not unpack into one directory")
+    return os.path.join(root, tops[0])
+
+
+def _zip_link(info):
+    mode = (info.external_attr >> 16) & 0o170000
+    return mode == 0o120000
+
+
+def _unzip(path, dest, why):
+    import zipfile
+    root = os.path.realpath(dest)
+    with zipfile.ZipFile(path) as zf:
+        infos = zf.infolist()
+        if sum(i.file_size for i in infos) > MAX_TREE_BYTES:
+            return _say(why, "the archive declares more than %d bytes" % MAX_TREE_BYTES)
+        keep = []
+        for info in infos:
+            if not _inside(root, info.filename):
+                return _say(why, ESCAPE)
+            if _zip_link(info):
+                continue
+            keep.append(info)
+        budget = MAX_TREE_BYTES
+        for info in keep:
+            target = os.path.join(root, info.filename)
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            with zf.open(info) as src:
+                got = _copy(src, target, budget)
+            if got is None:
+                return _say(why, "the archive unpacks past %d bytes" % MAX_TREE_BYTES)
+            budget -= got
+    return root
+
+
+def _unpack(kind, path, dest, why):
+    """The directory holding the tree, or NO_VERDICT. A member that escapes
+    `dest` fails the whole extraction before anything is written."""
+    try:
+        if kind == "zip":
+            return _unzip(path, dest, why)
+        return _untar(path, dest, why)
+    except Exception as exc:                                  # noqa: BLE001
+        return _say(why, "unreadable archive: %s" % str(exc)[:120])
+
+
+def _gh_tarball(slug, sha, archive, cwd, why):
+    if not _gh_slug_ok(slug):
+        return _say(why, "`%s` is not owner/repo" % slug)
+    try:
+        # Straight to the file, never through memory: a tarball can be as large
+        # as MAX_TREE_BYTES, which `tree_at` checks on the file once it is here.
+        # An argv list, never a shell; every value is checked before it gets here.
+        with open(archive, "wb") as fh:
+            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            out = subprocess.run(["gh", "api", "repos/%s/tarball/%s" % (slug, sha)], cwd=cwd,
+                                 stdout=fh, stderr=subprocess.PIPE, timeout=TREE_TIMEOUT,
+                                 stdin=subprocess.DEVNULL, env=_ENV.get())
+    except Exception as exc:                                  # noqa: BLE001
+        return _say(why, "gh could not send %s's tarball (%s)" % (slug, type(exc).__name__))
+    if out.returncode != 0 or not os.path.getsize(archive):
+        err = (out.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        return _say(why, "gh did not send %s's tarball (%s)"
+                    % (slug, err[0][:120] if err else "exited %d" % out.returncode))
+    return "tar"
+
+
+def _az_zip(slug, sha, archive, cwd, why):
+    parts = _az_slug(slug)
+    if parts is None:
+        return _say(why, "`%s` cannot be handed to az" % slug)
+    org, project, repo = parts
+    out, err = _az_call(["az", "devops", "invoke", "--area", "git", "--resource", "items",
+                         "--route-parameters", "project=%s" % project, "repositoryId=%s" % repo,
+                         "--query-parameters", "path=/", "recursionLevel=full",
+                         "versionDescriptor.version=%s" % sha,
+                         "versionDescriptor.versionType=commit",
+                         "$format=zip", "download=true",
+                         "--accept-media-type", "application/zip", "--out-file", archive,
+                         "--org", _az_org({"org": org}), "--detect", "false"],
+                        cwd, TREE_TIMEOUT)
+    if err:
+        return _say(why, "az did not export %s's tree (%s)" % (slug, err))
+    if not os.path.isfile(archive) or not os.path.getsize(archive):
+        return _say(why, "az exported no zip of %s" % slug)
+    return "zip"
+
+
+def tree_at(slug, sha, dest, cwd=None, env=None, why=None):
+    """Unpack repository `slug`'s tree at commit `sha` into the scratch
+    directory `dest`, and return the directory that holds the tree, or
+    NO_VERDICT.
+
+    GitHub sends a tarball (`gh api repos/<slug>/tarball/<sha>`), which
+    unpacks to its single top directory; Azure DevOps the zip export of its
+    `items` endpoint, which unpacks to `dest` itself. Both pass one guard: a
+    member that resolves outside `dest` fails the whole extraction before
+    anything is written, links are never unpacked, and an archive declaring
+    more than MAX_TREE_BYTES is refused."""
+    import shutil
+    import tempfile
+    with _using(env):
+        shape = _shape(slug)
+        if shape is None:
+            return _say(why, "`%s` is not owner/repo or org/project/repo" % (slug,))
+        if not (isinstance(sha, str) and _SHA.match(sha)):
+            return _say(why, "`%s` is not a commit" % (sha,))
+        if not (isinstance(dest, str) and os.path.isdir(dest)):
+            return _say(why, "the scratch directory `%s` is not there" % (dest,))
+        cwd = cwd or os.getcwd()
+        # The archive lives outside the tree it unpacks into.
+        scratch = tempfile.mkdtemp(prefix="daw-archive-")
+        try:
+            archive = os.path.join(scratch, "export")
+            if shape == 2:
+                kind = _gh_tarball(slug, sha, archive, cwd, why)
+            else:
+                kind = _az_zip(slug, sha, archive, cwd, why)
+            if kind is NO_VERDICT:
+                return NO_VERDICT
+            if os.path.getsize(archive) > MAX_TREE_BYTES:
+                return _say(why, "the archive is larger than %d bytes" % MAX_TREE_BYTES)
+            return _unpack(kind, archive, dest, why)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+def open_prs_by_me(root, limit=30, timeout=5, env=None):
+    """`(prs, None)`, each PR carrying `number`, `title`, `headRefName` and
+    `reviewDecision`, or `(None, why)` when the forge could not be asked."""
+    with _using(env):
+        target = _target(root)
+        if target is None:
+            return None, ".daw/config.yml is invalid, so the forge it names is unknown."
+        provider, remote = target
+        if provider == "azure":
+            return _az_mine(root, remote, limit, timeout)
+        return _gh_mine(root, limit, timeout)
+
+
+# ── issues and work items (#106) ─────────────────────────────────────────────
+#
+# `daw new` under `tickets.id-source: issue` opens the ticket's issue (GitHub)
+# or work item (Azure Boards) and takes its number as the ID's. Two answers,
+# as `open_prs_by_me` gives: `({"number", "url"}, None)`, or `(None, why)`
+# naming the CLI and the way it failed. A failure is never read as a number.
+# These are the only calls in this module that write to a forge.
+
+AZ_WORK_ITEM_TYPE = "Task"      # the one type in all four default processes
+_GH_ISSUE_URL = re.compile(r"^https?://\S+/issues/([0-9]+)$")
+
+
+def _gh_call(argv, root, timeout):
+    out = _run(argv, root, timeout)
+    if out is None:
+        return None, "gh could not run or did not answer in %ss." % timeout
+    if out.returncode != 0:
+        why = (out.stderr or "").strip().splitlines()
+        return None, "gh: " + (why[0][:120] if why else "exited %d" % out.returncode)
+    return out.stdout, None
+
+
+def _number_ok(number):
+    return isinstance(number, str) and number.isascii() and number.isdigit() \
+        and int(number) > 0
+
+
+def _az_item(out, remote):
+    """`{"number", "url"}` of a work item az answered with, or None."""
+    try:
+        item = json.loads(out or "")
+    except ValueError:
+        return None
+    if not isinstance(item, dict) or not isinstance(item.get("id"), int) or item["id"] <= 0:
+        return None
+    links = item.get("_links") if isinstance(item.get("_links"), dict) else {}
+    html = links.get("html") if isinstance(links.get("html"), dict) else {}
+    url = html.get("href")
+    if not (isinstance(url, str) and re.match(r"^https?://\S+$", url)):
+        url = "https://dev.azure.com/%s/%s/_workitems/edit/%d" % (
+            remote["org"], remote["project"], item["id"])
+    return {"number": item["id"], "url": url}
+
+
+def _az_remote(root):
+    target = _target(root)
+    if target is None:
+        return None, ".daw/config.yml is invalid, so the forge it names is unknown."
+    provider, remote = target
+    if provider != "azure":
+        return None, None
+    if not remote or remote.get("provider") != "azure":
+        return None, ("`forge: azure` is set in .daw/config.yml and the origin remote names no "
+                      "Azure DevOps repository.")
+    if not _az_safe(remote["org"], remote["project"]):
+        return None, "the origin remote names an Azure DevOps repository az is not given."
+    return remote, None
+
+
+def create_issue(root, title, body, timeout=TIMEOUT, env=None):
+    """Open an issue (gh) or a work item (az, a Task) titled `title`:
+    `({"number", "url"}, None)` or `(None, why)`."""
+    with _using(env):
+        if not (isinstance(title, str) and title.strip() and not title.startswith("-")
+                and "\n" not in title):
+            return None, "the title cannot be handed to the forge's CLI"
+        if not (isinstance(body, str) and body and not body.startswith("-")):
+            return None, "the body cannot be handed to the forge's CLI"
+        remote, why = _az_remote(root)
+        if why:
+            return None, why
+        if remote is not None:
+            out, why = _az_call(["az", "boards", "work-item", "create", "--title", title,
+                                 "--type", AZ_WORK_ITEM_TYPE, "--description", body,
+                                 "--org", _az_org(remote), "--project", remote["project"],
+                                 "--detect", "false", "-o", "json"], root, timeout)
+            if why:
+                return None, why
+            item = _az_item(out, remote)
+            if item is None:
+                return None, "az answered with something that is not a work item."
+            return item, None
+        out, why = _gh_call(["gh", "issue", "create", "--title", title, "--body", body],
+                            root, timeout)
+        if why:
+            return None, why
+        lines = [l.strip() for l in (out or "").splitlines() if l.strip()]
+        m = _GH_ISSUE_URL.match(lines[-1]) if lines else None
+        if not m:
+            return None, "gh answered with something that is not an issue's URL."
+        return {"number": int(m.group(1)), "url": lines[-1]}, None
+
+
+def issue_view(root, number, timeout=TIMEOUT, env=None):
+    """Issue or work item `number`, as `({"number", "url"}, None)`, or
+    `(None, why)` when the forge cannot say it is there."""
+    with _using(env):
+        number = str(number)
+        if not _number_ok(number):
+            return None, "%r is not an issue's number" % number
+        remote, why = _az_remote(root)
+        if why:
+            return None, why
+        if remote is not None:
+            out, why = _az_call(["az", "boards", "work-item", "show", "--id", number,
+                                 "--org", _az_org(remote), "--detect", "false", "-o", "json"],
+                                root, timeout)
+            if why:
+                return None, why
+            item = _az_item(out, remote)
+            if item is None or str(item["number"]) != number:
+                return None, "az answered with something that is not work item %s." % number
+            return item, None
+        out, why = _gh_call(["gh", "issue", "view", number, "--json", "number,url"], root, timeout)
+        if why:
+            return None, why
+        try:
+            issue = json.loads(out or "")
+        except ValueError:
+            issue = None
+        if not isinstance(issue, dict) or str(issue.get("number")) != number \
+                or not isinstance(issue.get("url"), str) \
+                or not re.match(r"^https?://\S+$", issue["url"]):
+            return None, "gh answered with something that is not issue %s." % number
+        return {"number": int(number), "url": issue["url"]}, None

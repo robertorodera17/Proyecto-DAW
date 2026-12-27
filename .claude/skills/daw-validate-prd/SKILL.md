@@ -43,6 +43,15 @@ Summary of what each ID covers, so you know what you are looking for:
 | F-PRD-08 | A mandatory structural section is missing |
 | F-PRD-09 | An AC matches none of the five EARS patterns (not DISCOVERY, not QUICK-FIX) |
 
+**An OpenSpec change.** A FEATURE's what is the change
+`openspec/changes/{ticket-lowercase}-{short-name}/` (`proposal.md` and `specs/{capability}/spec.md`).
+A ticket whose state has no `what` was classified before 0.58.0 and keeps its PRD,
+`docs/daw/prd/prd-{ticket}.md` (its format is in `.daw/LEGACY-PRD.md`), judged by the rules above. Give the script the change's folder (or its `proposal.md`, or the PRD path that does not
+exist — it then finds the ticket's change itself): the same rules run, with the same IDs, on the
+change's elements (the table in the catalog's §1 says which: an FR is a `### Requirement: FR-NN`, an
+AC a `#### Scenario: AC-NN`, and F-PRD-06 asks for `SHALL` or `MUST`). The report is
+`proposal.validation.md` inside the change, and the receipt seals every other file of it.
+
 **Tier modifier:** if `tier == "QUICK-FIX"`, none of `F-PRD-*` applies. Require only the
 fix-brief's 4 sections (Bug, Change, Regression test, Risk) present and non-empty → PASS.
 
@@ -106,6 +115,8 @@ fix-brief's 4 sections (Bug, Change, Regression test, Risk) present and non-empt
 └─────────────────────────────────────────────────────────────┘
 ```
 
+For a change, that row is `openspec/changes/[name]/proposal.validation.md`.
+
 The **Full report** row is the path the script printed, always, so the user can
 read the complete checklist instead of asking for it again.
 
@@ -123,7 +134,7 @@ read the complete checklist instead of asking for it again.
   re-validate.
 - A PRD in the FAILED state cannot be approved.
 
-## Updating .daw-state.json
+## Updating the ticket's state
 - Does not modify flags directly (the user's approval is what sets `gates.define`).
 
 ## Language

@@ -18,9 +18,9 @@ spec. A blocking gate.
   `gates.spec` is true).
 - The implemented code.
 - The tests, and their results.
-- `.daw/rules/validation-rules.instructions.md` §5 for the rules (F-VER-01 to F-VER-06, W-VER-01 to
+- `.daw/rules/validation-rules.instructions.md` §5 for the rules (F-VER-01 to F-VER-08, W-VER-01 to
   W-VER-03) — the single source of truth.
-- The `tier` from `.daw-state.json`.
+- The `tier` from `daw/tickets/<ID>/state.json`.
 
 ## Execution Protocol
 
@@ -43,6 +43,13 @@ spec. A blocking gate.
    - Lines ≥ 80%, branches ≥ 80%, functions ≥ 80% over the new/modified code. Below any of them is a
      FAIL, not a warning.
    - Core business logic between 80–90% is a WARNING (W-VER-02): it should be higher.
+   - With `tests.coverage` set in `.daw/config.yml`, the numbers are measured, not yours
+     (F-VER-08): `daw test green <block>` read the report the command wrote and recorded the
+     change's lines against the merge base, the totals and the merge base's total. The change's
+     lines must reach `tests.coverage.floor` (90 by default), and the total may not go down. A
+     receipt whose measured files changed since is **not measured**: run `daw test green` again.
+     A figure the format does not report (Cobertura's functions) is not asked for. Without
+     `tests.coverage`, the script warns that coverage is your report, not measured.
 
 4. **Verify sad paths** (F-VER-04):
    - Every endpoint or function accepting input needs at least one test with invalid input.
@@ -89,12 +96,17 @@ VERBATIM** — every row, every rule ID, on **every** run, including a re-valida
 has not changed. A PASSED run writes the content-hashed receipt the `verify` gate demands; without it
 the VERIFY→CLOSEOUT transition refuses.
 
-**What that receipt does and does not say.** DAW does not run your suite — it does not know your
-runner, your directory or your environment, and a gate that cannot be satisfied honestly gets
-satisfied dishonestly (`docs/RATIONALE.md` decisions 2 and 16). The script checks that the verdict is
+**What that receipt does and does not say.** One rule rests on runs DAW made itself: F-VER-07 asks
+every block of the spec for the green receipt `daw test green <block>` wrote with the project's
+`tests.local.command`, and refuses one a production file changed after (stale: run
+`python3 .daw/scripts/daw.py test green <block>` again). With no `tests.local`, or a run that could
+not start (`skipped`), it reports the tests as not proven, and refuses under
+`tests.local.required: true`. Everything else the script checks is that the verdict is
 **complete**: that no acceptance criterion is missing from it, no block is unaccounted for, the three
 coverage numbers are stated and clear the minimum, and lint and the sad paths have an answer instead
-of a silence. The numbers themselves remain your report of what you ran. Say that plainly to the
+of a silence. Those numbers remain your report of what you ran, except coverage when
+`tests.coverage` is set: F-VER-08 then reads the report the green run's command wrote, and F-VER-03
+uses its numbers instead of yours. Say that plainly to the
 user rather than letting the receipt imply more.
 
 **Every ❌ from the script is a mandatory loop** — but the loop is on the *report*, not the code:
@@ -181,7 +193,8 @@ Result: PASSED
 
 Every AC by its **identifier** (`AC-01`, not "the first criterion"), every block by its **number**,
 every test the spec promised by **name**, the three coverage numbers, and the floor quoted from the
-project. Those are what F-VER-01 to F-VER-06 look for, one rule each.
+project. Those are what F-VER-01 to F-VER-08 look for, one rule each, except F-VER-07 and F-VER-08,
+which read no report: they read the receipts `daw test green <block>` wrote.
 
 For a FIX, the fix-plan's steps and tests take the place of the blocks and the named tests. Each
 step by its number as `Step N`, each test by its `test_x` name or, when the plan only describes it,
@@ -226,7 +239,7 @@ replace it: the receipt says the verdict is complete, not that anyone independen
 ## Tier modifier: QUICK-FIX
 Does not apply — that tier has no VERIFY phase.
 
-## Updating .daw-state.json
+## Updating the ticket's state
 - `gates.verify` → `true` on PASS. The report is saved to `docs/daw/reports/verify-{ticket}.md`
   (derived path), including the WARNINGs that did not block. A BLOCKED run is written too — the
   round that failed is what explains the corrective loop that follows it.

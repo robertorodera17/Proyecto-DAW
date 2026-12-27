@@ -2,19 +2,264 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/DiluxOne/dilux-agentic-workflow/blob/main/daw/config.schema.json",
   "title": "DAW's settings for one project: .daw/config.yml",
-  "description": "Committed in the project and read by daw/scripts/daw_config.py, the one reader. A project without the file keeps today's flow, exactly as if it said `spec-format: daw`. Written by /daw-init (daw/scripts/daw_init.py).",
+  "description": "Committed in the project and read by daw/scripts/daw_config.py, the one reader. A project without the file gets the schema's defaults. Written by /daw-init (daw/scripts/daw_init.py). Every key says who may change it, and the reader refuses a schema key that does not: `x-daw-levels` lists the levels whose file may set it (`organization`, the workspace's `.daw/config.yml`, which is the repository's own file until a workspace is found; `repository`, the repository's file when it is not the workspace; `user`, `~/.daw/config.yml`), and `x-daw-merge` says how a lower level may move what a higher one set: `lower` (a number only goes down), `higher` (only up), `subset` (a list only loses items), `superset` (a list only gains items), `allowed-in` (one of the list the organization sets in the sibling key that `x-daw-allowed-in` names), `stricter-enum` (an enum written loosest first only moves towards its strict end), `fixed` (only the organization sets it) or `own` (the lowest level that sets it wins). A move against its direction is refused, never clamped. docs/INSTALL.md explains the levels.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version"],
   "properties": {
     "version": {
-      "description": "The format of this file. Only 1 exists.",
-      "const": 1
+      "description": "The format of this file. 1 is flat `key: value` lines; 2 also reads nested mappings and lists. Each file has its own: it is never merged.",
+      "enum": [1, 2],
+      "x-daw-levels": ["organization", "repository", "user"],
+      "x-daw-merge": "own"
     },
-    "spec-format": {
-      "description": "How a ticket's spec is written. `daw`: the spec carries the what and the how, as it always has. `openspec`: the spec names one `openspec/changes/<name>`, writes only the how (blocks, tests, order, gates), and its receipt seals that change too.",
-      "enum": ["daw", "openspec"],
-      "default": "daw"
+    "forge": {
+      "description": "Where the project's pull requests live, when the origin remote does not say it. `github`: asked through `gh`. `azure`: Azure DevOps Services, asked through `az` with the `azure-devops` extension. Unset: the origin remote's host decides (github.com, dev.azure.com, ssh.dev.azure.com, *.visualstudio.com), and any other host is asked through `gh`. `azure` on another host (a mirror, a proxy) reads the organisation, project and repository from the remote's path, which must end in `<org>/<project>/_git/<repo>` or `v3/<org>/<project>/<repo>`; a path that does not is no verdict.",
+      "enum": ["github", "azure"],
+      "x-daw-levels": ["organization", "repository"],
+      "x-daw-merge": "own"
+    },
+    "tests": {
+      "description": "The project's own tests, which DAW runs (#114): `daw test red <block>` before a block's code and `daw test green <block>` after it, each leaving a receipt in the ticket's `receipts/`.",
+      "type": "object",
+      "additionalProperties": false,
+      "x-daw-levels": ["organization", "repository"],
+      "x-daw-merge": "own",
+      "properties": {
+        "local": {
+          "description": "How the tests run on this machine. Unset `command`: DAW runs nothing, the pre hook does not ask for red receipts, and VERIFY reports the tests as not proven (a refusal under `required: true`).",
+          "type": "object",
+          "additionalProperties": false,
+          "x-daw-levels": ["organization", "repository"],
+          "x-daw-merge": "own",
+          "properties": {
+            "command": {
+              "description": "The command that runs the whole suite, run as an argument list (split like a shell would, never through a shell) from the repository's root, e.g. `python3 -m pytest`.",
+              "type": "string",
+              "x-daw-levels": ["organization", "repository"],
+              "x-daw-merge": "own"
+            },
+            "select": {
+              "description": "What is added to `command` to run only some tests: `{tests}` is replaced by the test identifiers the spec's Required tests name, each its own argument, e.g. `{tests}` for pytest or `-run {tests}` for go.",
+              "type": "string",
+              "x-daw-levels": ["organization", "repository"],
+              "x-daw-merge": "own"
+            },
+            "timeout-minutes": {
+              "description": "How long one run may take, in minutes, before DAW kills it (10 when unset); a run killed is a failure, never a skip.",
+              "type": "integer",
+              "minimum": 1,
+              "x-daw-levels": ["organization", "repository"],
+              "x-daw-merge": "own"
+            },
+            "paths": {
+              "description": "Globs (`**` is any number of folders) of the test files: a file a block lists that matches one is a test file, and every other file it lists is production, which the pre hook guards until the block's red receipt exists.",
+              "type": "array",
+              "items": {"type": "string"},
+              "x-daw-levels": ["organization", "repository"],
+              "x-daw-merge": "own"
+            },
+            "required": {
+              "description": "true: a test run that could not start (`skipped`), or no `command` at all, is not proven, and the pre hook and VERIFY refuse it. false, or unset: it is reported. Loosest first, so a repository may only make it stricter.",
+              "enum": [false, true],
+              "x-daw-levels": ["organization", "repository"],
+              "x-daw-merge": "stricter-enum"
+            }
+          }
+        },
+        "coverage": {
+          "description": "The coverage report `tests.local.command` writes, which `daw test green <block>` reads after the whole suite (#155): the lines the change adds or changes against its merge base must reach `floor`, and the total line coverage may not go down against the merge base's own run. VERIFY's F-VER-08 judges it, and F-VER-03 and F-TEST-04 use its numbers instead of the report's. Unset: coverage stays the model's report, not measured.",
+          "type": "object",
+          "additionalProperties": false,
+          "x-daw-levels": ["organization", "repository"],
+          "x-daw-merge": "own",
+          "properties": {
+            "report": {
+              "description": "The path, relative to the repository's root, of the file the command writes, e.g. `coverage.xml` or `coverage/lcov.info`. An absolute path, one holding `..` or a symlink is refused as not measured.",
+              "type": "string",
+              "x-daw-levels": ["organization", "repository"],
+              "x-daw-merge": "own"
+            },
+            "format": {
+              "description": "The report's format: `lcov` or `cobertura` (XML). Cobertura carries no function figure, so functions are not measured with it.",
+              "enum": ["lcov", "cobertura"],
+              "x-daw-levels": ["organization", "repository"],
+              "x-daw-merge": "own"
+            },
+            "floor": {
+              "description": "The percentage of the lines the change adds or changes that must be covered (90 when unset). A lower level may only raise it, and VERIFY refuses a change that lowers it against the merge base's `.daw/config.yml`.",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100,
+              "x-daw-levels": ["organization", "repository"],
+              "x-daw-merge": "higher"
+            }
+          }
+        }
+      }
+    },
+    "verify": {
+      "description": "What `daw verify`, the pull request check of a target repository, lets through (docs/CI.md).",
+      "type": "object",
+      "additionalProperties": false,
+      "x-daw-levels": ["organization", "repository"],
+      "x-daw-merge": "own",
+      "properties": {
+        "allow-no-ticket": {
+          "description": "A branch that names no ticket passes `daw verify` (rule V0-no-ticket) instead of failing it. Only the organization decides it.",
+          "type": "boolean",
+          "default": false,
+          "x-daw-levels": ["organization"],
+          "x-daw-merge": "fixed"
+        },
+        "allow-legacy": {
+          "description": "A legacy ticket, whose state is outside `daw/tickets/<ID>/`, is reported as not verifiable and passes `daw verify` (rule V5-legacy); `false` fails it. A repository may only make it stricter: `true` is the loose end. True by default until the legacy path is removed.",
+          "enum": [true, false],
+          "default": true,
+          "x-daw-levels": ["organization", "repository"],
+          "x-daw-merge": "stricter-enum"
+        }
+      }
+    },
+    "tickets": {
+      "description": "How tickets are born (#106) and reserved across machines (#104). `daw new` allocates the ID and pushes the ticket record to the registry branch `daw/tickets` (docs/TICKET-RECORDS.md); its owner's heartbeat and the lease after which a silent owner is orphaned are docs/METHOD.md, \"Tickets on origin\".",
+      "type": "object",
+      "additionalProperties": false,
+      "x-daw-levels": ["organization"],
+      "x-daw-merge": "own",
+      "properties": {
+        "id-source": {
+          "description": "Where a ticket's number comes from. `counter`: the highest number with the ID's prefix on the registry branch, plus one, at least three digits (`FEAT-001`). `issue`: `daw new` opens an issue (GitHub) or work item (Azure Boards) and the number is its own (`FEAT-123`), with its link in the record. Changing it on an organization that already has tickets is not supported.",
+          "enum": ["issue", "counter"],
+          "default": "counter",
+          "x-daw-levels": ["organization"],
+          "x-daw-merge": "fixed"
+        },
+        "heartbeat-minutes": {
+          "description": "How often the owner's session moves refs/daw/heartbeat/<ID> on origin.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "x-daw-levels": ["organization"],
+          "x-daw-merge": "fixed"
+        },
+        "lease-minutes": {
+          "description": "How long a heartbeat keeps its owner alive: older than this plus the clock tolerance, by the taker's clock, the reservation is orphaned.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 30,
+          "x-daw-levels": ["organization"],
+          "x-daw-merge": "lower"
+        },
+        "clock-tolerance-minutes": {
+          "description": "The drift between two machines' clocks the lease absorbs. Machines are expected to keep their clocks synchronised.",
+          "type": "integer",
+          "minimum": 0,
+          "default": 5,
+          "x-daw-levels": ["organization"],
+          "x-daw-merge": "fixed"
+        }
+      }
+    },
+    "limits": {
+      "description": "Where a ticket stops on its own and waits for a person (#109): at a limit it is parked with the matching reason (`parked` in its state), and every forward transition is refused until `daw unpark`. Each limit is counted in the ticket's journal (`attempt` records) and an unpark of its reason starts it again at zero.",
+      "type": "object",
+      "additionalProperties": false,
+      "x-daw-levels": ["organization", "repository"],
+      "x-daw-merge": "own",
+      "properties": {
+        "gate-attempts": {
+          "description": "How many failed validations of one artifact (the PRD or change, the spec) park the ticket with `gate-limit`; also the ceiling F-PRD-LOOP and F-SPEC-LOOP hold the header's loop counter to.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 3,
+          "x-daw-levels": ["organization", "repository"],
+          "x-daw-merge": "lower"
+        },
+        "review-rounds": {
+          "description": "How many failed review rounds of one block (`.daw-work/review-block-N.md` with a failing `verifier:` or `arch:` line) park the ticket with `review-limit`.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 3,
+          "x-daw-levels": ["organization", "repository"],
+          "x-daw-merge": "lower"
+        },
+        "ticket-minutes": {
+          "description": "How many minutes of runs (the durations `daw run` records, never an interactive session) a ticket may spend before it is parked with `time-limit`.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 180,
+          "x-daw-levels": ["organization", "repository"],
+          "x-daw-merge": "lower"
+        }
+      }
+    },
+    "worker": {
+      "description": "DAW's unattended worker (`daw worker` and `daw run`, which come in later versions): who it is. docs/worker.md says how to create the identity on each forge.",
+      "type": "object",
+      "additionalProperties": false,
+      "x-daw-levels": ["organization"],
+      "x-daw-merge": "own",
+      "properties": {
+        "identity": {
+          "description": "The worker's own identity: the `name` and `email` its commits carry as author and committer, and the account it acts as on each forge (`github`: a GitHub App or a machine user; `azure`: a service principal or a dedicated account). Its credentials come only from the environment (`DAW_GITHUB_TOKEN`, `DAW_AZURE_TOKEN`) or from the forge CLI's login of the operating-system account. A worker refuses to start without it. Only the organization sets it.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "email"],
+          "x-daw-levels": ["organization"],
+          "x-daw-merge": "fixed",
+          "properties": {
+            "name": {
+              "description": "The name the worker's commits carry, as author and committer.",
+              "type": "string",
+              "x-daw-levels": ["organization"],
+              "x-daw-merge": "fixed"
+            },
+            "email": {
+              "description": "The e-mail the worker's commits carry, as author and committer.",
+              "type": "string",
+              "x-daw-levels": ["organization"],
+              "x-daw-merge": "fixed"
+            },
+            "github": {
+              "description": "The GitHub account the worker acts as: a GitHub App or a machine user.",
+              "type": "string",
+              "x-daw-levels": ["organization"],
+              "x-daw-merge": "fixed"
+            },
+            "azure": {
+              "description": "The Azure DevOps account the worker acts as: a service principal or a dedicated account.",
+              "type": "string",
+              "x-daw-levels": ["organization"],
+              "x-daw-merge": "fixed"
+            }
+          }
+        }
+      }
+    },
+    "run": {
+      "description": "How a run (`daw run` and `daw worker`, which come in later versions) starts the tool it runs.",
+      "type": "object",
+      "additionalProperties": false,
+      "x-daw-levels": ["organization", "repository"],
+      "x-daw-merge": "own",
+      "properties": {
+        "timeout-minutes": {
+          "description": "How many minutes one run of the tool may last before it is stopped with every process it started, and its outcome is `timed_out` (daw/scripts/headless.py, docs/HEADLESS.md). A repository may only shorten it.",
+          "type": "integer",
+          "minimum": 1,
+          "default": 20,
+          "x-daw-levels": ["organization", "repository"],
+          "x-daw-merge": "lower"
+        },
+        "full-access": {
+          "description": "The run starts the tool in its widest permission mode. It starts only when `DAW_ISOLATED=1` is set in its environment, which the operator sets only inside a container or a virtual machine: DAW cannot check isolation, and the variable is the operator's statement that it holds (docs/worker.md). Only the organization sets it.",
+          "type": "boolean",
+          "default": false,
+          "x-daw-levels": ["organization"],
+          "x-daw-merge": "fixed"
+        }
+      }
     }
   }
 }

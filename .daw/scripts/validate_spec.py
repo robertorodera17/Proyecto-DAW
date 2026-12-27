@@ -30,8 +30,9 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import daw_config  # noqa: E402
 import daw_receipt  # noqa: E402 — same directory, resolved above
+import daw_change  # noqa: E402 — the one reader of a ticket's FR/NFR/AC
+import daw_park  # noqa: E402 — the counters and the limits (#109)
 
 # A block opens with `## Block N — name`; a fix-plan's unit is a numbered step
 # under `## Solution — steps`. Both are what the create-spec templates emit.
@@ -172,17 +173,6 @@ def _repo_relative(path):
         return ab
 
 
-def _prd_ids(prd_text, prefix):
-    """IDs of the given prefix that OPEN a bullet in the PRD — same rule as
-    validate_prd.py, so the two scripts count the same requirements."""
-    ids = []
-    for ln in prd_text.splitlines():
-        m = re.match(r"\s*[-*]\s+\**(" + prefix + r"-\d+)\**\s*[:.(]", ln)
-        if m and m.group(1) not in ids:
-            ids.append(m.group(1))
-    return ids
-
-
 def _find_prd(spec_path, spec_text, explicit):
     """The PRD this spec answers to: the flag, else the header table, else the
     conventional path for the ticket named in the filename."""
@@ -216,7 +206,10 @@ def _find_prd(spec_path, spec_text, explicit):
 # thing the loop cannot produce for itself — a person deciding. Three rounds of a
 # model correcting its own document without converging is the signal that what is
 # missing is a decision, not another pass.
-LOOP_CEILING = 3
+#
+# The ceiling is `limits.gate-attempts` of the config (#109), the same number
+# that parks the ticket after that many failed validations: one ceiling, not
+# two. Its default, 3, is the ceiling this rule always had.
 
 
 def _loop_count(text, label):
@@ -258,19 +251,28 @@ def _copied_lines(text, files):
     return [_norm(ln) for ln in text.splitlines() if _norm(ln) in what]
 
 
-def _openspec_rules(text, repo, fail, ok):
-    """F-SPEC-OS-01/02, run only under `spec-format: openspec`."""
+def _openspec_rules(text, repo, fail, ok, expected=None):
+    """F-SPEC-OS-01/02, run for a new FEATURE and for any spec naming a change.
+
+    `expected` is the change DEFINE wrote for this ticket, when it wrote one:
+    the spec has to name that one. A spec answering to another ticket's change
+    is a how for a what nobody approved for this ticket."""
     named = daw_receipt.openspec_named(text)
     change, files = None, []
     if not named:
-        fail("F-SPEC-OS-01", "the spec names no OpenSpec change. Under spec-format: openspec it "
-                             "carries one line, `**OpenSpec change:** openspec/changes/<name>`")
+        fail("F-SPEC-OS-01", "the spec names no OpenSpec change. A FEATURE classified with "
+                             "`what: openspec` carries one line, "
+                             "`**OpenSpec change:** openspec/changes/<name>`")
     else:
         try:
             change = daw_receipt.openspec_change(text)
             if not os.path.isfile(os.path.join(repo, *change.split("/"), "proposal.md")):
                 raise daw_receipt.SealError("%s has no proposal.md (does the folder exist?)"
                                             % change)
+            if expected and change != expected:
+                raise daw_receipt.SealError(
+                    "the spec names %s, and this ticket's change — the one DEFINE wrote and "
+                    "the define gate sealed — is %s. Name that one" % (change, expected))
             files = daw_receipt.change_files(repo, change)
         except daw_receipt.SealError as why:
             fail("F-SPEC-OS-01", str(why))
@@ -297,24 +299,26 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("spec")
     ap.add_argument("--tier", default="FEATURE", choices=daw_receipt.TIERS)
+    ap.add_argument("--check", action="store_true",
+                    help="run the same rules and print the same table and the receipt it would "
+                         "write, writing nothing (no receipt, no journal line, no report): "
+                         "what `daw verify` runs")
     ap.add_argument("--prd", default=None,
                     help="the PRD to check coverage against; found from the spec if omitted")
     args = ap.parse_args()
+    daw_receipt.CHECK = args.check
     try:
         text = open(args.spec, encoding="utf-8").read()
     except (OSError, UnicodeDecodeError) as exc:
         print(f"validate_spec: cannot read {args.spec}: {exc}", file=sys.stderr)
         sys.exit(3)
 
-    # The project's spec format, through the one reader. No `.daw/config.yml` is
-    # today's flow; an invalid one is not read as the default, it stops here.
+    # The method version of the ticket, through the one reader: `openspec` for a
+    # ticket classified since #101, None for one classified before (it keeps
+    # the PRD path), `unknown` for a state nobody can read, which is a FAIL
+    # below and never quietly the legacy path.
     repo = daw_receipt.repo_root(args.spec)
-    try:
-        spec_format = daw_config.spec_format(repo)
-    except daw_config.Invalid as why:
-        print(f"validate_spec: .daw/config.yml is invalid ({why}). It is not read as the "
-              "default: fix it, then validate again.", file=sys.stderr)
-        sys.exit(3)
+    what_version = daw_receipt.ticket_what(repo)
 
     rows, fails, warns = [], 0, 0
 
@@ -347,54 +351,67 @@ def main():
         units = [("Fix-plan", text)]
 
     # ── PRD → spec coverage (F-SPEC-01/02/03) ────────────────────────────────
-    prd_path = _find_prd(args.spec, text, args.prd)
-    prd_text = ""
-    if prd_path:
-        try:
-            prd_text = open(prd_path, encoding="utf-8").read()
-        except (OSError, UnicodeDecodeError):
-            prd_text = ""
+    # Through the one accessor, `daw_change.what_of`: the ticket's PRD when one
+    # is on disk (the define gate's rule, `define_change`), else its change. `--prd` still wins when given, and the
+    # PRD the header names still answers for a ticket that has no change.
+    m_ticket = re.match(r"(?:spec|fix)-(.+)\.md$", os.path.basename(args.spec))
+    ticket = m_ticket.group(1) if m_ticket else None
+    what, source, expected, what_error = None, None, None, None
+    try:
+        expected = daw_change.define_change(repo, ticket) if ticket else None
+        if args.prd or not expected:
+            prd_path = _find_prd(args.spec, text, args.prd)
+            if prd_path:
+                what, source = daw_change.what_of(repo, ticket, prd_path)
+        else:
+            what, source = daw_change.what_of(repo, ticket)
+    except daw_change.ChangeError as why:
+        what_error = str(why)
+    from_change = bool(source) and source == expected and not args.prd
+    where = "the change" if from_change else "the PRD"
 
-    frs = nfrs = acs = None            # set only when a PRD parsed to something
+    frs = nfrs = acs = None            # set only when the what parsed to something
     if is_fix:
         # The catalog scopes §2.1 to FEATURE: a fix-plan answers to an RCA, not
         # to a PRD's FR/NFR/AC. Demanding a PRD here failed every fix-plan for
         # the absence of a document its tier does not produce.
         rows.append("  ·  F-SPEC-01/02/03 do not apply to FIX (no PRD; the plan answers to the RCA)")
-    elif not prd_text:
+    elif what_error:
+        fail("F-SPEC-01/02/03", "coverage was NOT checked: " + what_error)
+    elif not what:
         # Reporting the three as unchecked is the honest move. Silently skipping
         # them is how a spec covering nothing passes coverage.
         fail("F-SPEC-01/02/03", "the PRD could not be read, so coverage was NOT checked. "
                                 "Pass --prd <path> and run again")
     else:
-        frs, nfrs, acs = (_prd_ids(prd_text, p) for p in ("FR", "NFR", "AC"))
+        frs, nfrs, acs = ([i["id"] for i in what[p]] for p in ("FR", "NFR", "AC"))
         # A readable PRD that parses to zero IDs is the same emptiness as an
         # unreadable one, one step later: "all 0 FR are referenced" is a rule
         # that measured nothing vouching anyway. `validate_prd.py` refuses such
         # a document too (F-PRD-05), so getting here with empty lists means the
         # wrong file — or a format this parser cannot read. Both are a NO.
         if not frs or not acs:
-            fail("F-SPEC-01/02/03", "the PRD at %s parses to %s, so coverage cannot be "
+            fail("F-SPEC-01/02/03", "%s at %s parses to %s, so coverage cannot be "
                                     "checked against it. Point --prd at this ticket's "
                                     "validated PRD" % (
-                                        _repo_relative(prd_path),
+                                        where, source if from_change else _repo_relative(source),
                                         " and ".join(p for p, i in (("no FR", frs), ("no AC", acs))
                                                      if not i)))
             frs = nfrs = acs = None    # sentinel: skip the three rules below
 
-    if frs is not None and prd_text and not is_fix:
+    if frs is not None and not is_fix:
         uncovered = [i for i in frs if not re.search(r"\b%s\b" % i, text)]
         if uncovered:
-            fail("F-SPEC-01", f"FR from the PRD covered by no block: {', '.join(uncovered)}")
+            fail("F-SPEC-01", f"FR from {where} covered by no block: {', '.join(uncovered)}")
         else:
-            ok("F-SPEC-01", f"all {len(frs)} FR from the PRD are referenced by a block")
+            ok("F-SPEC-01", f"all {len(frs)} FR from {where} are referenced by a block")
 
         tests_text = " ".join(_part(b, "Required tests") for _, b in units) or text
         untested = [i for i in acs if not re.search(r"\b%s\b" % i, tests_text)]
         if untested:
-            fail("F-SPEC-02", f"AC from the PRD named by no test: {', '.join(untested)}")
+            fail("F-SPEC-02", f"AC from {where} named by no test: {', '.join(untested)}")
         else:
-            ok("F-SPEC-02", f"all {len(acs)} AC from the PRD are named by at least one test")
+            ok("F-SPEC-02", f"all {len(acs)} AC from {where} are named by at least one test")
 
         # A strategy is prose, not a mention: an NFR listed with nothing beside
         # it is the row that made this rule necessary.
@@ -569,11 +586,19 @@ def main():
     if not is_fix and SCHEMA.search(text) and not ROLLBACK.search(text):
         warn("W-SPEC-03", "schema changes with no rollback or reverse-migration consideration")
 
-    # ── The OpenSpec bridge (F-SPEC-OS-01/02), only under spec-format: openspec ─
-    # A FEATURE spec owes a change. A FIX answers to an RCA, not to a change, so a
-    # fix-plan is held to the bridge only when it names one itself.
-    if spec_format == "openspec" and (not is_fix or daw_receipt.openspec_named(text)):
-        _openspec_rules(text, repo, fail, ok)
+    # ── The OpenSpec bridge (F-SPEC-OS-01/02) ──────────────────────────────────
+    # A new FEATURE's spec (`what: openspec`) owes a change. A FIX answers to an
+    # RCA, not to a change, and a legacy ticket (no `what`) to its PRD, so each
+    # is held to the bridge only when its spec names a change itself.
+    if what_version == daw_receipt.WHAT_UNKNOWN:
+        import daw_state  # same directory; names the file the resolver read
+        fail("F-SPEC-OS-01", "the ticket's method version cannot be read: its state (%s) is "
+                             % daw_state.display(daw_state.state_path(repo)) +
+                             "unreadable or its `what` is not one the helper writes. It is not "
+                             "read as the legacy path: repair the state, then validate again")
+    elif ((what_version == daw_receipt.WHAT_OPENSPEC and not is_fix)
+          or daw_receipt.openspec_named(text)):
+        _openspec_rules(text, repo, fail, ok, expected=expected)
 
     # What the receipt will hash: the spec and the change it names, whatever the
     # config says — the seal goes by the spec. A change that cannot be sealed is
@@ -599,9 +624,10 @@ def main():
         fail("F-SPEC-LOOP", f"the header says {since} loop(s) since the last human decision but only "
              f"{total_loops} in total. The total counts every round and is never reset, so it "
              "cannot be the smaller of the two: one of the counters was not incremented.")
-    if loops >= LOOP_CEILING:
+    ceiling = daw_park.gate_limit(args.spec)
+    if loops >= ceiling:
         fail("F-SPEC-LOOP", f"this artifact has been through {loops} corrective loops "
-                            f"(the ceiling is {LOOP_CEILING}). Three rounds of correcting a "
+                            f"(the ceiling is {ceiling}, `limits.gate-attempts`). Rounds of correcting a "
                             "document without converging is the signal that what is missing is a "
                             "decision, not another pass. Stop and put the open question to the "
                             "user; getting past this means editing it with them and resetting the "
@@ -609,7 +635,7 @@ def main():
                             "one of the three stops that do not have a mode.")
     else:
         ok("F-SPEC-LOOP", f"{loops} loop(s) since a human decided, under the ceiling of "
-                     f"{LOOP_CEILING}; {total_loops} in total for this document")
+                     f"{ceiling}; {total_loops} in total for this document")
 
     result = "PASSED" if fails == 0 else f"FAILED ({fails} FAIL{'S' if fails > 1 else ''})"
     report = [f"/daw-validate-spec {args.spec} — {result}", "─" * 64]
@@ -625,20 +651,25 @@ def main():
     # Persisted, the checklist exists whether or not the model pastes it, and
     # the approval the user gives can point at a file instead of a claim.
     report_path = None
-    try:
-        report_path = re.sub(r"\.md$", "", os.path.abspath(args.spec)) + ".validation.md"
-        with open(report_path, "w", encoding="utf-8") as fh:
-            fh.write("```\n" + "\n".join(report + tail) + "\n```\n")
-        print(f"Report: {_repo_relative(report_path)}")
-    except OSError:
-        report_path = None
+    if not args.check:
+        try:
+            report_path = re.sub(r"\.md$", "", os.path.abspath(args.spec)) + ".validation.md"
+            with open(report_path, "w", encoding="utf-8") as fh:
+                fh.write("```\n" + "\n".join(report + tail) + "\n```\n")
+            print(f"Report: {_repo_relative(report_path)}")
+        except OSError:
+            report_path = None
+
+    # One attempt of the `gate` counter (#109): at `limits.gate-attempts`
+    # failures the ticket is parked. Never under --check.
+    daw_park.record_validation(args.spec, rows, fails > 0, check=args.check)
 
     if fails == 0:
         # One writer for all six receipts, so the rule cannot drift six ways —
         # and so that writing one is RECORDED in the journal the gate reads.
         change = daw_receipt.openspec_change(text)
-        print("Receipt: .daw-sessions/" + daw_receipt.write(args.spec, "spec", sealed, args.tier,
-                                                           openspec=change))
+        print(daw_receipt.receipt_line(args.spec, "spec", sealed, args.tier,
+                                       openspec=change))
         if change:
             print(f"Seals: {change} — editing it after approval drops the approval")
 

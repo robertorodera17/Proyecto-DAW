@@ -1,20 +1,20 @@
 ---
 applyTo: '**'
-version: 2.0.1
+version: 2.3.0
 ---
 
 # Phase 4: VERIFY
 
 **Goal:** verify that the complete implementation does what the spec said it would.
 
-Read `.daw-state.json.tier` to determine your behavior.
+Read the state's `tier` to determine your behavior.
 
 ---
 
 ## Step 1: Module Verification
 
 1. Run `daw-verify-module`, applying **every rule in section 5 of
-   `.daw/rules/validation-rules.instructions.md`** (F-VER-01 to F-VER-06, W-VER-01 to W-VER-03).
+   `.daw/rules/validation-rules.instructions.md`** (F-VER-01 to F-VER-08, W-VER-01 to W-VER-03).
    This skill verifies:
    - Every AC in the PRD has a passing test (F-VER-01 — FAIL if missing). On FIX with no PRD for
      the ticket, the fix-plan's steps and tests are the contract, and F-VER-01 says so; a PRD that
@@ -22,7 +22,13 @@ Read `.daw-state.json.tier` to determine your behavior.
    - Every task in the spec is implemented (F-VER-02 — FAIL if missing). On FIX, every numbered
      step under the fix-plan's `## Solution — steps` is done, named in the report as `Step N`.
    - Test coverage ≥ 80% lines, ≥ 80% branches and ≥ 80% functions over new/modified code
-     (F-VER-03 — FAIL if any of the three is below).
+     (F-VER-03 — FAIL if any of the three is below). With `tests.coverage` set, the numbers are
+     the ones DAW measured, not the report's, and a figure the format does not carry is not asked.
+   - With `tests.coverage` set, the coverage `daw test green` measured from the report the
+     command wrote (F-VER-08): the change's lines reach `tests.coverage.floor` (90 by default),
+     the total is not lower than the merge base's, and the report is still true of the files it
+     measured — otherwise FAIL, "not measured" when it cannot be read. Without it, a WARNING that
+     coverage is the model's report, not measured.
    - Every endpoint/function taking input has at least one sad-path test (F-VER-04 — FAIL if only
      happy path).
    - Lint/type checker passes with no errors (F-VER-05 — FAIL on errors).
@@ -34,7 +40,7 @@ Read `.daw-state.json.tier` to determine your behavior.
    - Fragile tests: order dependencies, global state, hardcoded values (W-VER-03 — WARNING).
 2. If it FAILS:
    - Show the report with the failing items.
-   - **Go back to the CODE phase:** update `.daw-state.json` with `phase` → `"CODE"`. Clear the
+   - **Go back to the CODE phase:** update `daw/tickets/<ID>/state.json` with `phase` → `"CODE"`. Clear the
      invalidated gates with
      `.daw/scripts/transition.py --to CODE --action "corrective loop: <reason>" --clear-gate tests
      --clear-gate sast --clear-gate verify` — the fix has to re-earn them. Tell the user:
@@ -60,9 +66,11 @@ Then run `.daw/scripts/validate_verify.py` over it. A PASSED run writes
 `.daw-sessions/verify-validated-<hash>` and **the `verify` gate asks for it**, so VERIFY→CLOSEOUT no
 longer rests on the boolean alone. What that receipt attests is that the verdict is **complete** —
 no acceptance criterion missing, no block unaccounted for, the three coverage numbers stated and
-above the floor, lint and the sad paths answered. It does not attest that the tests pass: DAW does
-not run your suite (`docs/RATIONALE.md` decisions 2 and 16), and the numbers stay your report of
-what you ran. Say that to the user rather than letting the receipt imply more.
+above the floor, lint and the sad paths answered. The tests passing is attested only by F-VER-07,
+which reads the green receipts `daw test green <block>` wrote by running `tests.local.command`, and
+refuses one a production file changed after, and the coverage only by F-VER-08 when
+`tests.coverage` is set, which reads the report the same run wrote; without it the coverage
+numbers, and always the counts, stay your report of what you ran (`docs/RATIONALE.md` decisions 2 and 16). Say that to the user rather than letting the receipt imply more.
 
 A gate whose only trace is `true` in the state cannot be read six months later. This is the
 phase whose verdict is worth the most in writing, because it is the one that says whether what
@@ -115,7 +123,7 @@ Only after the user approves:
 1. **Commit this phase's artifact** with `Skill(skill="daw-commit")`: the verification report.
    Documentation commit — `📝 docs`, no source code. What was verified goes on the record before
    the closeout, not as part of it.
-2. Update `.daw-state.json`:
+2. Update `daw/tickets/<ID>/state.json`:
    - `phase` → `"CLOSEOUT"`
    - Add an entry to `history`: transition VERIFY → CLOSEOUT, **stamped with `ticket` and `tier`** (see `.daw/rules/state.instructions.md`)
 

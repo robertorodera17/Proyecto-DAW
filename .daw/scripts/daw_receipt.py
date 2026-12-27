@@ -23,9 +23,22 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
+from datetime import datetime, timezone
 
 JOURNAL = ".daw-journal.jsonl"
 SESSIONS = ".daw-sessions"
+
+
+def _journal_line(record):
+    """One journal line, its credentials redacted (`daw_worker.journal_line`,
+    #111)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import daw_worker
+    return daw_worker.journal_line(record)
 
 
 def _tiers():
@@ -55,6 +68,53 @@ def _tiers():
 
 
 TIERS = _tiers()
+
+
+def now_iso():
+    """The one clock every DAW record is stamped with: UTC, to the second.
+
+    Transitions, journal records and the hooks' bookkeeping all read it, so a
+    report that subtracts one record's moment from another's is subtracting
+    two readings of the same clock. Explicit Z suffix: `isoformat()` would give
+    +00:00, and the history's validator expects Z.
+    """
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _git_config(key, cwd):
+    try:
+        r = subprocess.run(["git", "config", "--get", key], cwd=cwd or None,
+                           capture_output=True, text=True, timeout=2,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def author(cwd=None):
+    """Who the session says it is: `user.name <user.email>`, as git reports them.
+
+    Self-declared, so it is recorded and never trusted: no rule reads it. Two
+    seconds at most, and `unknown` when either half is missing or git cannot
+    answer, because naming the author must never cost a transition.
+    """
+    name = _git_config("user.name", cwd)
+    email = _git_config("user.email", cwd)
+    if not name or not email:
+        return "unknown"
+    return "%s <%s>" % (name, email)
+
+
+def without_at(record):
+    """The record as a repeat is compared: its moment left out.
+
+    Every record carries the moment it was written, so comparing whole records
+    would make every repeat look new — the dedupes compare what happened, not
+    when.
+    """
+    if not isinstance(record, dict):
+        return record
+    return {k: v for k, v in record.items() if k != "at"}
 
 
 
@@ -125,17 +185,67 @@ def digest_of(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
+# ── The method version a ticket was classified under ─────────────────────────
+#
+# The what of a ticket used to be chosen by a project setting, which could
+# change under a running ticket. It is the
+# ticket's now: `transition.py` writes `what: "openspec"` on the edge out of
+# CLASSIFY, and a state with no `what` is a ticket classified before that, which
+# keeps the PRD path until its CLOSEOUT. This is the one place a script reads it
+# from, so the validators and the gate cannot disagree about which path a ticket
+# is on.
+WHAT_OPENSPEC = "openspec"
+WHAT_UNKNOWN = "unknown"
+
+
+def what_of_state(state):
+    """`openspec`, None (a legacy ticket: no `what`), or `unknown` for a state
+    that is not a mapping or a `what` that is not one the method writes."""
+    if not isinstance(state, dict):
+        return WHAT_UNKNOWN
+    what = state.get("what")
+    if what is None:
+        return None
+    return WHAT_OPENSPEC if what == WHAT_OPENSPEC else WHAT_UNKNOWN
+
+
+def ticket_what(repo):
+    """The method version of the ticket in `repo`'s state, wherever
+    `daw_state.state_path` says it is (the ticket's folder on its branch, the
+    CLASSIFY file, or a legacy ticket's file).
+
+    No state file is no ticket, which reads as None like a legacy ticket. A
+    state that cannot be read is `unknown`, never None: a reader that cannot
+    tell must not quietly pick the legacy path.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import daw_state  # same directory; the one answer to "where is the state"
+    try:
+        path = daw_state.state_path(repo)
+    except (OSError, ValueError):
+        return WHAT_UNKNOWN
+    if not os.path.lexists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return what_of_state(json.load(fh))
+    except (OSError, ValueError):
+        return WHAT_UNKNOWN
+
+
 # ── The OpenSpec change a spec names, sealed with it ─────────────────────────
 #
-# Under `spec-format: openspec` the what lives in an OpenSpec change and the
-# spec writes only the how. Approving the spec approves both, so the receipt
+# For a ticket with `what: openspec` the what lives in an OpenSpec change and
+# the spec writes only the how. Approving the spec approves both, so the receipt
 # has to name both: hashing the spec alone let the change be rewritten after
 # the approval with every gate still green. `sealed_text` is the one place that
 # says what a spec's receipt covers, and the validator and the gate both call
 # it — two copies of "what is sealed" is how they come to disagree.
 #
-# It goes by what the SPEC names, never by the config: switching the project
-# back to `spec-format: daw` mid-ticket must not unseal a change already sealed.
+# It goes by what the SPEC names, never by the state or a config: a legacy
+# ticket whose spec named a change keeps that change sealed.
 OPENSPEC_LABEL = re.compile(r"^[ \t]*\*\*OpenSpec change:\*\*[ \t]*(.*?)[ \t]*$", re.M)
 CHANGE_PATH = re.compile(r"^openspec/changes/([a-z0-9][a-z0-9-]*)/?$")
 SEAL_MAX_FILES = 400
@@ -230,7 +340,122 @@ def sealed_text(spec_path, text, root=None):
     return text + "".join("%s\0%s\0" % (relp, body) for relp, body in change_files(root, change))
 
 
-def write(artifact_path, prefix, text, tier=None, asof=None, openspec=None):
+def change_sealed(root, change):
+    """What the `define` receipt of a change hashes: every file of the change.
+
+    DEFINE writes the what of a FEATURE as an OpenSpec change, and approving it
+    approves every file in it, so every file is sealed — `relpath\\0content\\0`
+    each, in sorted order, through `change_files` (the same caps, the same
+    refusal of symlinks, the same fail-closed reading as `sealed_text`). Edit,
+    add or remove one and the digest moves.
+
+    The one exclusion is `*.validation.md`, the report `validate_prd.py` writes
+    beside the proposal. It is written AFTER the digest is taken, so sealing it
+    would make every passing run break its own receipt; it carries the report
+    and never feeds a verdict.
+    """
+    return "".join("%s\0%s\0" % (relp, body) for relp, body in change_files(root, change)
+                   if not relp.endswith(".validation.md"))
+
+
+def _state_module():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import daw_state
+    return daw_state
+
+
+def location(root, ticket=None):
+    """(receipts folder, journal, ticket or None) where a receipt of this checkout is written.
+
+    A ticket's own folder (`daw/tickets/<ID>/receipts/` and its
+    `journal.jsonl`, #103) when the checkout is on a ticket; for a record
+    `transition.py` writes on leaving CLASSIFY (`ticket` named), whenever no
+    legacy ticket is open; today's `.daw-sessions/` and
+    `.daw-journal.jsonl` otherwise (legacy, CLASSIFY, IDLE).
+    """
+    ds = _state_module()
+    if ticket:
+        proof = ticket if ds.record_in_folder(root, ticket) else None
+    else:
+        proof = ds.proof_ticket(root)
+    return ds.receipts_dir(root, proof), ds.ticket_journal_path(root, proof), proof
+
+
+def witness(root, name, extra=None):
+    """Record in the journal that a DAW helper wrote `name` (the recorded
+    config of #100), as `write` does for a receipt: the ticket's journal when
+    `extra` names a ticket whose proof is its folder. Best effort: an
+    unwritten line costs the witness, and the gate then refuses."""
+    record = dict(extra or {})
+    record.update({"record": "receipt", "name": name, "file": name, "at": now_iso()})
+    _, journal, _ = location(root, record.get("ticket"))
+    try:
+        os.makedirs(os.path.dirname(journal), exist_ok=True)
+        with open(journal, "a", encoding="utf-8") as fh:
+            fh.write(_journal_line(record) + "\n")
+    except OSError:
+        pass
+
+
+# Check mode (#105). `daw verify` asks every validator what receipt it WOULD
+# write for the committed artifact, and compares that with the receipt the
+# ticket carries. Set by a validator's `--check`, in its own process only:
+# `shown` then writes nothing (no receipt, no journal line) and says what it
+# computed instead.
+CHECK = False
+
+
+def compute(artifact_path, prefix, text, tier=None, asof=None, openspec=None, root=None):
+    """The receipt `write` would write, as `(name, body)`, writing nothing.
+
+    `body` is every line but `at:`, the moment, which only a write has: the
+    filename the receipt names, then `tier:`, `asof:` and `openspec:` when
+    given. `write` writes exactly this, so a receipt and its recomputation
+    cannot disagree on anything but the moment."""
+    name = "%s-validated-%s" % (prefix, digest_of(text))
+    filename = os.path.basename(os.path.abspath(artifact_path))
+    body = filename + "\n"
+    if tier:
+        body += "tier: %s\n" % tier
+    if asof:
+        body += "asof: %s\n" % asof
+    if openspec:
+        body += "openspec: %s\n" % openspec
+    return name, body
+
+
+def shown(*args, **kwargs):
+    """`write`, and the receipt's place as a person reads it: relative to the
+    repository, `daw/tickets/<ID>/receipts/<name>` on a ticket's branch,
+    `.daw-sessions/<name>` otherwise. What the validators print.
+
+    Under `CHECK`, nothing is written and the place is where it would be."""
+    root = kwargs.get("root") or repo_root(args[0])
+    name = compute(*args, **kwargs)[0] if CHECK else write(*args, **kwargs)
+    folder, _, _ = location(root)
+    return os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/")
+
+
+def receipt_line(*args, **kwargs):
+    """The line a validator prints for its receipt: `Receipt: <path>`, after
+    writing it; under `CHECK`, `Receipt (check): <path>` and one machine line,
+    `Receipt-check: {"name", "file", "tier", "asof", "openspec"}`, the receipt
+    it would have written, which `daw verify` reads."""
+    path = shown(*args, **kwargs)
+    if not CHECK:
+        return "Receipt: " + path
+    name, body = compute(*args, **kwargs)
+    fields = {"name": name, "file": body.splitlines()[0], "tier": None, "asof": None,
+              "openspec": None}
+    for line in body.splitlines()[1:]:
+        key, _, value = line.partition(": ")
+        fields[key] = value
+    return "Receipt (check): %s\nReceipt-check: %s" % (path, json.dumps(fields, sort_keys=True))
+
+
+def write(artifact_path, prefix, text, tier=None, asof=None, openspec=None, root=None):
     """Write the receipt for `artifact_path` and record having written it.
 
     Returns the receipt's name, so the caller can print it.
@@ -253,43 +478,57 @@ def write(artifact_path, prefix, text, tier=None, asof=None, openspec=None):
     receipt indistinguishable from one earned this morning. Recorded here, the
     gate can ask; unrecorded, there was nothing to ask.
     """
-    root = repo_root(artifact_path)
-    name = "%s-validated-%s" % (prefix, digest_of(text))
-    sess = os.path.join(root, SESSIONS)
+    root = root or repo_root(artifact_path)
+    name, body = compute(artifact_path, prefix, text, tier, asof, openspec, root)
+    # Where: the ticket's folder on a ticket's branch, so the receipt is
+    # committed with the ticket and a clone reads it (#103); `.daw-sessions/`
+    # for a legacy ticket and outside a ticket, as before.
+    sess, journal, ticket = location(root)
     os.makedirs(sess, exist_ok=True)
     filename = os.path.basename(os.path.abspath(artifact_path))
+    at = now_iso()
     with open(os.path.join(sess, name), "w", encoding="utf-8") as fh:
-        fh.write(filename + "\n")
-        if tier:
-            fh.write("tier: %s\n" % tier)
-        if asof:
-            fh.write("asof: %s\n" % asof)
-        if openspec:
-            fh.write("openspec: %s\n" % openspec)
+        fh.write(body)
+        # The moment it was written: read by people and by `daw report`,
+        # never by a gate, which judges a receipt by its bytes (and SAST's
+        # by its `asof`).
+        if ticket:
+            fh.write("at: %s\n" % at)
     # Best effort, like every other write to the journal: a record that cannot be
     # kept must not stop a validation that passed. It costs the extra guarantee,
     # not the run.
     try:
         record = {"record": "receipt", "name": name, "file": filename}
+        if ticket:
+            record["ticket"] = ticket
         if tier:
             record["tier"] = tier
         if asof:
             record["asof"] = asof
         if openspec:
             record["openspec"] = openspec
-        line = json.dumps(record, sort_keys=True)
-        with open(os.path.join(root, JOURNAL), "a+", encoding="utf-8") as fh:
+        record["at"] = at
+        line = _journal_line(record)
+        os.makedirs(os.path.dirname(journal), exist_ok=True)
+        with open(journal, "a+", encoding="utf-8") as fh:
             # Re-validating unchanged bytes is legitimate and common — the same
             # digest, the same record. Twice in a row is noise the audit then
             # has to explain (measured: lines 48/49 of a live journal, identical
             # and consecutive, one validator run). Skip only the exact repeat of
             # the LAST line: a later re-validation after other records is a real
-            # event and stays.
+            # event and stays. Compared without `at`: a repeat differs from
+            # the last line only in its moment, and that is still a repeat.
             fh.seek(0)
             tail = ""
             for tail in fh:
                 pass
-            if tail.strip() != line:
+            try:
+                last = json.loads(tail) if tail.strip() else None
+            except ValueError:
+                last = None
+            # Like with like: the last line was written redacted (#111), so
+            # the record is compared as it would be written, not as held.
+            if without_at(last) != without_at(json.loads(line)):
                 fh.write(line + "\n")
     except OSError:
         pass

@@ -4,7 +4,7 @@
 Two modes (same graph, same `validate()`):
 
 - `--mode pre` (PreToolUse, default): reads the event from stdin; if the target
-  is .daw-state.json, validates disk→new (reconstructed from tool_input) BEFORE
+  is the state file, validates disk→new (reconstructed from tool_input) BEFORE
   the write lands. Covers Edit|Write|NotebookEdit (the hook's matcher).
 - `--mode post` (PostToolUse): ignores the event; revalidates the state ON DISK
   as a complete chain from IDLE (the `history` IS the chain, no external
@@ -20,11 +20,32 @@ import argparse
 import datetime
 import fnmatch
 import hashlib
+import importlib
 import json
 import os
 import re
 import subprocess
 import sys
+import importlib.util as _ilu
+
+# The one matcher of "does this branch name this ticket" (#95): both gates
+# below and the index's row update ask it, so no two of them can disagree.
+# Loaded once per process and registered, so every module that asks holds
+# the SAME function: one matcher, not two copies that happen to agree today.
+_branch = sys.modules.get("daw_branch")
+if _branch is None:
+    _bspec = _ilu.spec_from_file_location(
+        "daw_branch",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "daw_branch.py"))
+    _branch = _ilu.module_from_spec(_bspec)
+    _bspec.loader.exec_module(_branch)
+    sys.modules["daw_branch"] = _branch
+
+# Where the state is (#102): the one resolver every script and hook asks.
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import daw_state  # noqa: E402
+import daw_worker  # noqa: E402  (no credential in a journal line, #111)
 
 # Verbs that mean a tool is writing. Matched as substrings because every tool
 # spells it differently — `Write`, `write_file`, `create_file`, `apply_patch`,
@@ -66,7 +87,8 @@ class Block(Exception):
 
 
 def _idle_template():
-    return {"tier": None, "phase": IDLE, "autonomy": None, "gates": {}, "history": []}
+    return {"tier": None, "phase": IDLE, "autonomy": None, "gates": {}, "history": [],
+            "config": None}
 
 
 def _load_disk_state(path):
@@ -202,7 +224,13 @@ def _is_resume(entry):
 
 
 def _paused_at(history, upto, ticket=None):
-    """The phase the last UNRESUMED pause left, or None if there is none.
+    """The phase the last UNRESUMED pause left, or None if there is none."""
+    pause = _paused_entry(history, upto, ticket)
+    return pause.get("from") if pause else None
+
+
+def _paused_entry(history, upto, ticket=None):
+    """The last UNRESUMED pause, the entry itself, or None if there is none.
 
     It used to read `history[-1]` alone — the entry immediately before the
     resume — which assumed the pause was the last thing that ever happened. That
@@ -240,7 +268,7 @@ def _paused_at(history, upto, ticket=None):
         if pending_resumes:
             pending_resumes -= 1           # this pause was already picked back up
             continue
-        return entry.get("from")
+        return entry
     return None
 
 
@@ -410,6 +438,11 @@ def _check_entry_shape(entry):
     ts = entry.get("timestamp", "")
     if not isinstance(ts, str) or not _ISO8601.match(ts):
         raise Block(f"non-ISO-8601 timestamp in history: {ts!r}")
+    # `by` is the session's self-declared git identity: recorded, never read by
+    # a rule. Optional (entries written before it existed have none), but when
+    # present it is a name, not a structure something could hide in.
+    if "by" in entry and not isinstance(entry["by"], str):
+        raise Block(f"`by` in a history entry is not a string: {entry['by']!r}")
 
 
 def _check_idle_invariant(new_state):
@@ -441,6 +474,18 @@ def _check_idle_invariant(new_state):
             f"at IDLE `autonomy` must be null (it is {new_state.get('autonomy')!r}). It is chosen "
             "when a request is classified and it ends with the ticket — otherwise the next one "
             "inherits a decision to stop asking that nobody made for it."
+        )
+    if new_state.get("what") is not None:
+        raise Block(
+            f"at IDLE `what` must be null (it is {new_state.get('what')!r}). It is the method "
+            "version a ticket was classified under, and it ends with the ticket: the next one "
+            "records its own when it leaves CLASSIFY."
+        )
+    if new_state.get("config") is not None:
+        raise Block(
+            "at IDLE `config` must be null. It names the config a ticket recorded when it left "
+            "CLASSIFY, and it ends with the ticket — otherwise the next one runs under a config "
+            "it never recorded."
         )
 
 
@@ -575,6 +620,76 @@ def _check_autonomy(old_state, new_state, appended):
         "waits for a human is decided when the request is classified, with the user looking at "
         "the box, and again when a paused ticket is resumed — and nowhere else. To change it "
         'now, walk away from this ticket (action "abandon: …") and reclassify.'
+    )
+
+
+WHAT_VALUES = ("openspec",)
+
+
+def reentry_what(history, upto, entry):
+    """The `what` a resume or a split child re-enters with: the one stamped on
+    the pause it rests on (null when that run was a legacy ticket's).
+
+    A resume answers this ticket's last unresumed pause; a split child, its
+    parent's split-pause. The helper restores it from here, and the hook
+    demands exactly this value, so neither can pick another path on the way
+    back in."""
+    if _is_resume(entry):
+        pause = _paused_entry(history, upto, entry.get("ticket"))
+    elif _is_split_open(entry):
+        parent = _split_parent(entry.get("ticket"))
+        pause = _split_pause_of(history, upto, parent) if parent else None
+    else:
+        pause = None
+    what = pause.get("what") if isinstance(pause, dict) else None
+    return what if what in WHAT_VALUES else None
+
+
+def _check_what(old_state, new_state, appended, history_before):
+    """`what`, the method version, is recorded on the edge out of CLASSIFY, and
+    holds until IDLE.
+
+    A ticket with `what: openspec` writes its what as an OpenSpec change; a
+    state with no `what` is one classified before the field existed, which
+    keeps the PRD path. So dropping or changing the field is a way to take the
+    legacy path on a new ticket, and it is refused: null to `openspec` only on
+    an edge out of CLASSIFY (or back from a pause, to the value the pause
+    carried), and back to null only at IDLE. Absent reads as null, so every
+    state written before the field existed still loads. Leaving CLASSIFY with
+    no `what` at all is refused by the edge gate `what_missing`, on a real
+    write, so a new ticket cannot take the legacy path by omission either.
+    """
+    raw_new = new_state.get("what")
+    if raw_new is not None and raw_new not in WHAT_VALUES:
+        raise Block(
+            f"`what` must be null or \"openspec\", got {raw_new!r}. It is the method version "
+            "the ticket was classified under, and the helper writes it; nothing else is a value."
+        )
+    edges = [e for e in appended if isinstance(e, dict)]
+    leaving = [e for e in edges if e.get("from") == CLASSIFY and e.get("to") not in (IDLE, CLASSIFY)]
+    old_what = old_state.get("what")
+    if old_what == raw_new:
+        return
+    if new_state.get("phase", IDLE) == IDLE:
+        return                       # the reset; `_check_idle_invariant` demands null
+    if leaving and old_what is None:
+        return
+    history = list(history_before) + edges
+    base = len(history_before)
+    for idx, e in enumerate(edges):
+        if e.get("from") == IDLE and (_is_resume(e) or _is_split_open(e)):
+            expected = reentry_what(history, base + idx, e)
+            if raw_new == expected:
+                return
+            raise Block(
+                f"`what` is {raw_new!r} on the way back in, and the pause this rests on carried "
+                f"{expected!r}. A ticket keeps the method version it was classified under."
+            )
+    raise Block(
+        f"`what` changed {old_what!r}→{raw_new!r} outside CLASSIFY. It is the method version "
+        "the ticket was classified under, recorded on the edge out of CLASSIFY, and it holds "
+        "until the ticket ends. To change it, walk away from this ticket (action \"abandon: …\") "
+        "and classify it again."
     )
 
 
@@ -733,6 +848,194 @@ def _check_tier(old_state, new_state, appended):
         'one (action "abandon: …") and reclassify. Letting it change mid-run turns the graph '
         "into a menu — every tier's shortcut becomes available to every ticket."
     )
+
+
+def _config_module():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import daw_config
+    return daw_config
+
+
+def _config_witness(root, name, ticket=None):
+    """The digest the journal's last line for `name` recorded; None when the
+    journal witnesses nothing at all (no journal, no run), "" when it has no
+    line for `name`. The ticket's own journal when its record is in its
+    folder (#103), the root's for a legacy ticket."""
+    in_folder = daw_state.record_in_folder(root, ticket)
+    journal = daw_state.ticket_journal_path(root, ticket if in_folder else None)
+    if in_folder and (daw_state.config_path(root, ticket)
+                      != os.path.join(daw_state.ticket_dir(root, ticket), daw_state.CONFIG)):
+        # A ticket that left CLASSIFY before #103: its record is still in
+        # `.daw-sessions/`, and its witness in the root journal.
+        journal = daw_state.journal_path(root)
+    if not os.path.exists(journal):
+        state_file = (daw_state.ticket_path(root, ticket) if in_folder
+                      else daw_state.state_path(root))
+        try:
+            with open(state_file, encoding="utf-8") as fh:
+                started = bool((json.load(fh) or {}).get("history"))
+        except (OSError, ValueError, AttributeError):
+            return None
+        if not started:
+            return None
+    found = ""
+    for e in _read_journal_file(journal):
+        if isinstance(e, dict) and e.get("record") == "receipt" and e.get("name") == name:
+            found = str(e.get("digest") or "")
+    return found
+
+
+def _leaves_classify(entry):
+    """The edge out of CLASSIFY into a ticket's work: not back to IDLE, and
+    not into FREE, which carries no ticket and so no record."""
+    return (isinstance(entry, dict) and entry.get("from") == CLASSIFY
+            and entry.get("to") not in (IDLE, CLASSIFY, "FREE"))
+
+
+def config_record_missing(root, old_state, new_state):
+    """The edge out of CLASSIFY needs the config this ticket will use,
+    recorded (#100): the state's `config`, which `_check_config_record` then
+    verifies against `.daw-sessions/config-<ticket>.json`. An edge gate, asked
+    by the hook and the helper for the one fresh edge, beside the context
+    check: a repository with no family and no file records the defaults too,
+    so dropping either cannot skip it."""
+    old_h, new_h = (old_state.get("history") or []), (new_state.get("history") or [])
+    fresh = new_h[len(old_h):]
+    if len(fresh) != 1 or not _leaves_classify(fresh[0]):
+        return None
+    # A run with no ticket names no record, and earns no gate either
+    # (`_check_gates_have_a_ticket`), so there is nothing a config would decide.
+    if new_state.get("config") is not None or not new_state.get("ticket"):
+        return None
+    return ("leaving CLASSIFY needs the config this ticket will use, recorded: the state's "
+            "`config` is null. Take this edge with `transition.py`, which reads the "
+            "organization's config (the workspace's `.daw/config.yml` in a family, this "
+            "repository's otherwise) and records it in `daw/tickets/<ticket>/config.json`.")
+
+
+def what_missing(root, old_state, new_state):
+    """The edge out of CLASSIFY records the ticket's method version (#101).
+
+    `_check_what` refuses `what` dropped or changed once it is set, but a
+    state that left CLASSIFY with no `what` at all reads as a ticket
+    classified before the field existed, and keeps the legacy PRD path for
+    good: nothing after that edge may add it. So the one fresh edge out of
+    CLASSIFY into a ticket's work must carry `what: openspec`. An edge gate,
+    asked by the hook on a real write beside the config record, so a
+    hand-built state judged by `validate()` alone still loads."""
+    old_h, new_h = (old_state.get("history") or []), (new_state.get("history") or [])
+    fresh = new_h[len(old_h):]
+    if len(fresh) != 1 or not _leaves_classify(fresh[0]):
+        return None
+    if new_state.get("what") == "openspec" or not new_state.get("ticket"):
+        return None
+    return ("leaving CLASSIFY needs the ticket's method version: the state's `what` is "
+            f"{new_state.get('what')!r}, and a new ticket is classified as \"openspec\". A "
+            "state with no `what` would take the legacy PRD path for good. Take this edge "
+            "with `transition.py`, which writes it.")
+
+
+def _check_ticket_registered(root, old_state, new_state, state_path=None):
+    """The edge out of CLASSIFY needs a ticket born in the registry (#106):
+    `daw/tickets/<ID>.md` on the branch `daw/tickets`, read at the local
+    remote-tracking ref (a hook never reads the network; `transition.py`
+    fetches it first). An edge gate, asked for the one fresh edge only, so a
+    ticket already past CLASSIFY (a legacy state, a paused or resumed ticket)
+    never meets it. FREE and IDLE take no ID, and a legacy state file is
+    exempt. The reason, or None."""
+    old_h, new_h = (old_state.get("history") or []), (new_state.get("history") or [])
+    fresh = new_h[len(old_h):]
+    if len(fresh) != 1 or not _leaves_classify(fresh[0]):
+        return None
+    if (new_state.get("tier") or old_state.get("tier")) == "FREE":
+        return None
+    if state_path is not None and daw_state.kind_of(state_path)[0] == "legacy":
+        return None
+    ticket = new_state.get("ticket")
+    if not ticket:
+        return None                     # no ticket names no record; earns no gate either
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import daw_tickets
+    ref = daw_tickets.tracking_ref(root)
+    try:
+        rec = daw_tickets.load(root, ticket, ref)
+    except daw_tickets.Invalid as bad:
+        return ("leaving CLASSIFY with %s: its ticket record breaks its schema (%s). It is "
+                "written by `daw new` and nothing else." % (ticket, bad))
+    if rec is None:
+        return ("leaving CLASSIFY with %s: %s has no ticket record on the registry branch "
+                "`%s` (read at %s). A ticket's ID comes from `daw new --tier <TIER> --title "
+                "\"<title>\"`, which writes its record, or is the ID of a record that exists; "
+                "the model never makes one up, and a tracker's ID is not a ticket."
+                % (ticket, ticket, daw_tickets.BRANCH, ref or "no registry"))
+    return None
+
+
+def _check_config_record(old_state, new_state, appended, state_path, replaying=False,
+                         skip_edges=0):
+    """The config a ticket left CLASSIFY with is recorded, and holds (#100).
+
+    The edge out of CLASSIFY (to anything but IDLE) carries `config:
+    {workspace_sha, digest}`, written by `transition.py` with the record
+    `.daw-sessions/config-<ticket>.json`, which the journal witnesses. After
+    that edge `config` cannot change, as with the tier, and every later edge
+    checks the record again: an edited one is refused as tampered. The hook
+    never reads the network; only the helper reads the workspace.
+    """
+    new_phase = new_state.get("phase", IDLE)
+    old_phase = old_state.get("phase", IDLE)
+    cfg, old_cfg = new_state.get("config"), old_state.get("config")
+    if new_phase == IDLE:
+        return                          # `_check_idle_invariant` wants it null there
+    if cfg is not None and not (isinstance(cfg, dict) and isinstance(cfg.get("digest"), str)
+                                and set(cfg) <= {"workspace_sha", "digest"}):
+        raise Block(f"`config` must be `{{workspace_sha, digest}}` or null, got {cfg!r}.")
+    # Post mode replays a whole run: it judges the edge that just landed, never
+    # the ones before it, which were judged when they landed.
+    fresh = appended[max(skip_edges, len(appended) - 1):] if replaying else appended
+    leaving = any(_leaves_classify(e) for e in fresh)
+    resuming = old_phase == IDLE
+    if not replaying and old_cfg is not None and old_phase not in (IDLE, CLASSIFY) \
+            and cfg != old_cfg:
+        raise Block(
+            "`config` changed after the ticket left CLASSIFY. It names the config this ticket "
+            "recorded then, and it holds for the whole ticket, as the tier does: a change in "
+            "the workspace reaches the next ticket. To take it, walk away from this one "
+            '(action "abandon: …") and classify again.'
+        )
+    if not replaying and old_cfg is None and cfg is not None \
+            and not (leaving or resuming or old_phase == CLASSIFY):
+        raise Block(
+            "`config` appeared mid-ticket. It is recorded by `transition.py` on the edge out "
+            "of CLASSIFY, and nowhere else."
+        )
+    if state_path is None or cfg is None or not (appended or cfg != old_cfg):
+        return                          # no repository to read a record from, or no record
+    root = daw_state.root_of(state_path)
+    ticket = new_state.get("ticket")
+    dc = _config_module()
+    try:
+        dc.record_path(root, ticket)
+        name = dc.record_name(ticket)
+    except dc.Invalid as why:
+        raise Block("the recorded config cannot be named: %s" % why)
+    seen = _config_witness(root, name, ticket)
+    if seen is not None and seen != cfg["digest"]:
+        where = os.path.relpath(dc.record_path(root, ticket), root).replace(os.sep, "/")
+        raise Block(
+            f"`{where}` is not the record `transition.py` wrote: the journal "
+            "witnesses " + ("no such record" if not seen else "a record with another digest")
+            + ". It is written when the ticket leaves CLASSIFY, never by hand; walk away "
+            'from this ticket (action "abandon: …") and classify it again.'
+        )
+    try:
+        dc.verify_record(root, ticket, cfg)
+    except dc.Invalid as why:
+        raise Block(
+            f"the recorded config is tampered: {why}. It is what this ticket's gates read, "
+            "so it is not edited after CLASSIFY; walk away from this ticket "
+            '(action "abandon: …") and classify it again.'
+        )
 
 
 def _check_ticket_continuity(old_state, new_state):
@@ -908,6 +1211,95 @@ def _check_gate_owner(old_state, new_state, graph, appended):
         )
 
 
+def _check_not_parked(old_state, new_state, appended, graph):
+    """Refuse a forward edge out of a parked state, naming the reason (#109)."""
+    parked = old_state.get("parked")
+    if not isinstance(parked, dict):
+        return
+    tier = new_state.get("tier") or old_state.get("tier")
+    try:
+        edges = _effective_edges(graph, tier) if isinstance(tier, (str, type(None))) else {}
+    except Block:
+        edges = {}
+    for entry in appended:
+        src, dst = entry.get("from"), entry.get("to")
+        if src == dst or (dst == IDLE and _is_walkaway(entry)):
+            continue
+        cfg = edges.get("%s->%s" % (src, dst))
+        if isinstance(cfg, dict) and cfg.get("clears"):
+            continue                    # going back is how a parked ticket is corrected
+        import daw_park
+        ticket = old_state.get("ticket") or new_state.get("ticket") or "the ticket"
+        raise Block("%s. %s->%s is a forward transition and waits until it is unparked. %s"
+                    % (daw_park.describe(ticket, parked), src, dst,
+                       daw_park.remedy(ticket, parked)))
+
+
+def _check_parked_unchanged(old_state, new_state, appended):
+    """`parked` is written by `daw park` and `daw unpark` alone (#109).
+
+    A write that appends no history entry returns before the refusal of a
+    forward edge, so without this an Edit of the state clearing `parked` was
+    the way past the stop, the answer never journaled. A write may carry it
+    unchanged; the one edge that clears it is the end of the ticket, a
+    closeout or an abandon, never a pause (a resume would walk past it)."""
+    before, after = old_state.get("parked"), new_state.get("parked")
+    if before == after:
+        return
+    last = appended[-1] if appended else None
+    if (after is None and isinstance(last, dict) and last.get("to") == IDLE
+            and not _is_pause(last)):
+        return
+    import daw_park
+    ticket = old_state.get("ticket") or new_state.get("ticket") or "the ticket"
+    if isinstance(before, dict):
+        raise Block("%s, and a write of the state cannot change that: `parked` is written by "
+                    "`daw park` and `daw unpark` alone, which journal why. %s"
+                    % (daw_park.describe(ticket, before), daw_park.remedy(ticket, before)))
+    raise Block("`parked` is written by `daw park %s` alone, which journals why and pushes it; "
+                "a write of the state cannot park a ticket." % ticket)
+
+
+def _check_parked_journaled(state, state_path):
+    """Post mode's half of `parked` (#109): the state on disk agrees with the
+    journal `daw park` and `daw unpark` write beside it.
+
+    The replay cannot tell their write from a Bash/jq one, and the pre-write
+    hook never sees the shell, so what it reads is the journal: a `parked`
+    the journal's last park or answer does not account for was written by
+    hand. Cleared is accounted for by an answer, or by the end of the ticket
+    (the closeout and an abandon clear it with no answer); set, by a park of
+    the same reason and detail."""
+    ticket = state.get("ticket")
+    if not state_path or not daw_state.ticket_id_ok(ticket):
+        return
+    import daw_park
+    root = daw_state.root_of(state_path)
+    last = None
+    for rec in daw_park.records(root, ticket):
+        if rec.get("record") in ("park", "answer"):
+            last = rec
+    parked = state.get("parked")
+    if isinstance(parked, dict):
+        if (isinstance(last, dict) and last.get("record") == "park"
+                and last.get("reason") == parked.get("reason")
+                and last.get("detail") == parked.get("detail")):
+            return
+        raise Block("%s, and no `daw park` in its journal says so: `parked` was written by "
+                    "hand, likely through the shell. `daw park` and `daw unpark` alone write "
+                    "it." % daw_park.describe(ticket, parked))
+    if not (isinstance(last, dict) and last.get("record") == "park"):
+        return
+    hist = state.get("history") or []
+    end = hist[-1] if hist and isinstance(hist[-1], dict) else {}
+    if end.get("to") == IDLE and not _is_pause(end):
+        return
+    raise Block("%s was parked (%s) and its state no longer says so, with no `daw unpark` in "
+                "its journal: `parked` was cleared by hand, likely through the shell. A person "
+                "answers it with `daw unpark %s`, which journals why."
+                % (ticket, last.get("reason"), ticket))
+
+
 def validate(old_state, new_state, graph, tool_name=None, max_appended=1,
              gates_scope="all", skip_edges=0, state_path=None):
     old_h, new_h = _check_append_only(old_state, new_state)
@@ -920,13 +1312,26 @@ def validate(old_state, new_state, graph, tool_name=None, max_appended=1,
     # path and the helper both pass a cap. The two newest rules read it so they
     # judge the edge being taken now, not the run already taken.
     _replaying = max_appended is None
+    # The ticket's type first: the checks after it (the config record names a
+    # file by it) would otherwise refuse a ticket that is not a string with a
+    # reason about their own job, not about what a ticket must be.
+    _check_ticket_shape(new_state)
+    _check_config_record(old_state, new_state, appended, state_path, replaying=_replaying,
+                         skip_edges=skip_edges)
     _check_free_is_the_users_word(old_state, new_state, appended, replaying=_replaying)
     _check_the_ticket_has_a_name(new_state, appended, replaying=_replaying)
     _check_autonomy(old_state, new_state, appended)
+    _check_what(old_state, new_state, appended, old_h)
     _check_ticket_continuity(old_state, new_state)
     _check_entry_ticket(old_state, new_state, appended)
     _check_idle_invariant(new_state)
-    _check_ticket_shape(new_state)
+    # Before the early return too (#109): an in-phase write is how `parked`
+    # would be cleared by hand. Not in post mode's replay: `daw park` and
+    # `daw unpark` write it, and the replay sees what they wrote.
+    if not _replaying:
+        _check_parked_unchanged(old_state, new_state, appended)
+    else:
+        _check_parked_journaled(new_state, state_path)
     # Also before the early return: an in-phase write is exactly how a gate is
     # claimed, so the phase it is claimed from has to be judged here or nowhere.
     _check_gate_owner(old_state, new_state, graph, appended)
@@ -1005,6 +1410,14 @@ def validate(old_state, new_state, graph, tool_name=None, max_appended=1,
             )
         _last = entry["timestamp"]
 
+    # A parked ticket waits (#109): every forward edge is refused naming why,
+    # in the function the hook and `transition.py --write` both call. Going
+    # back, a pause, an abandon and a claim event stay open, so a parked
+    # ticket can still be set aside. Never in post mode's replay, which judges
+    # edges already taken.
+    if not _replaying:
+        _check_not_parked(old_state, new_state, appended, graph)
+
     # Internal contiguity.
     for a, b in zip(appended, appended[1:]):
         if a["to"] != b["from"]:
@@ -1027,7 +1440,7 @@ def validate(old_state, new_state, graph, tool_name=None, max_appended=1,
         raise Block(
             f"the first transition starts at {first_from} but the previous state "
             f"is at {old_phase}. History is appended to what is ON DISK: re-read "
-            ".daw-state.json and append from the phase it actually holds. If the run really "
+            "the state file and append from the phase it actually holds. If the run really "
             f"is at {first_from}, the edge that got there has to be written and validated "
             "first — one write, one transition."
         )
@@ -1398,7 +1811,7 @@ def _outside_repo(target, root):
 #   .daw-sessions/    the receipts six of the eight gates read
 #   .daw-journal.jsonl the append-only record the erase check compares against
 #
-# `.daw-state.json` and `.daw-paused/` are deliberately NOT here: writing the
+# The state file and `.daw-paused/` are deliberately NOT here: writing the
 # state is how the pipeline advances, and that write is what every other rule in
 # this file judges.
 PROTECTED_PREFIXES = (".daw/", ".daw-sessions/")
@@ -1675,6 +2088,66 @@ def quickfix_scope_denied(target, root, state):
     return None
 
 
+def red_receipt_missing(target, root, state):
+    """A write to a production file of the block in progress before its red
+    receipt exists (#114). Returns the reason to refuse, or None to allow.
+
+    In CODE, with `tests.local.command` set, the block in progress
+    (`daw_tests.block_in_progress`: the journal's last `block` record) owns the
+    files its spec lists, and those that do not match `tests.local.paths` are
+    production. Writing one waits for `daw test red <N>` to have shown the
+    block's tests exist and fail, witnessed in the journal. A `skipped` receipt
+    (the command could not start) is let through with a notice, unless
+    `tests.local.required` is true. The hook only READS here; running the tests
+    is the CLI's job.
+    """
+    if (state.get("phase") or IDLE) != "CODE":
+        return None
+    ticket = (state.get("ticket") or "").strip()
+    if not ticket or _outside_repo(target, root):
+        return None
+    daw_tests = _daw_module("daw_tests")
+    try:
+        local = daw_tests.settings(root)
+    except daw_tests.daw_config.Invalid:
+        return None      # an unreadable config is refused where the config is read
+    if local is None:
+        return None
+    rel = os.path.relpath(target, root).replace(os.sep, "/")
+    paths = local.get("paths") or []
+    number = daw_tests.block_in_progress(root, state)
+    if number is None:
+        return None
+    try:
+        block = daw_tests.find_block(daw_tests.read_blocks(root, ticket), number)
+    except daw_tests.Refused:
+        return None
+    if rel not in daw_tests.production_files(block, paths):
+        return None
+    got = daw_tests.read_receipt(root, ticket, "red", number)
+    earn = "`python3 .daw/scripts/daw.py test red %d`" % number
+    if got is None:
+        return ("`%s` is a production file of Block %d, and Block %d has no red receipt yet. "
+                "Write the block's Required tests first, then run %s: it runs them with "
+                "`tests.local.command` and records that each exists and fails. A receipt "
+                "written by hand is not one: the journal witnesses the runs."
+                % (rel, number, number, earn))
+    if got.get("result") == "skipped":
+        if daw_tests.required(root):
+            return ("`%s` is a production file of Block %d, and its red receipt says the "
+                    "tests were skipped (%s). `tests.local.required` is true, so a skipped run "
+                    "proves nothing: make the command start, then run %s again."
+                    % (rel, number, got.get("reason") or "the command could not start", earn))
+        print("DAW notice: Block %d's red receipt says its tests were skipped (%s); the write "
+              "goes on, not proven." % (number, got.get("reason") or "the command could not "
+                                                                     "start"), file=sys.stderr)
+        return None
+    if got.get("result") != "red":
+        return ("`%s` is a production file of Block %d, and its red receipt does not record a "
+                "red run. Run %s." % (rel, number, earn))
+    return None
+
+
 # The artifacts a standing gate rests on, and the phase that owns each. The
 # graph already clears these gates on the way back — `CODE->PLAN` clears `spec`
 # and `threat` — so the seal and the release are the same fact read twice.
@@ -1747,16 +2220,30 @@ def sealed_artifact_denied(target, root, state):
 #
 #   six of them  resolve a content-hashed receipt over the document the phase
 #                produced, so what is attested is that the DOCUMENT is complete —
-#                never that the work it describes was done. DAW does not run your
-#                suite and does not scan your code.
+#                never that the work it describes was done. DAW does not scan
+#                your code, and runs your tests only through `tests.local`
+#                (`daw test red|green`, read by `red_receipt_missing` and F-VER-07).
 #   `commit`     asks git.
-#   `pr`         asks the forge, through `gh`.
+#   `pr`         asks the forge, through `forge.py`: `gh` on GitHub, `az` on
+#                Azure DevOps.
 #
 # That split is a decision rather than an unfinished job, and `docs/RATIONALE.md`
 # decision 16 has the table.
 
 
-def _receipt_witnesses(state_path_root):
+def _proof_journal(root, ticket=None):
+    """The journal a receipt of `ticket` is recorded in: the ticket's own
+    `journal.jsonl` when its proof is its folder (#103), the root's otherwise."""
+    return daw_state.ticket_journal_path(root, daw_state.proof_ticket_for(root, ticket))
+
+
+def _proof_journal_lines(root, ticket=None):
+    """Every well-formed object in that journal, unscoped: a receipt record
+    names the file it was written for, not always a ticket."""
+    return _read_journal_file(_proof_journal(root, ticket))
+
+
+def _receipt_witnesses(state_path_root, ticket=None):
     """The receipts the journal records a validator as having written.
 
     Returns None when there is no journal AND no run — "unknown", never "empty".
@@ -1777,21 +2264,32 @@ def _receipt_witnesses(state_path_root):
     refusal says so; that is a minute of work, and the alternative is a hatch
     that stays open forever because somebody might once have needed it.
     """
-    if not os.path.exists(journal_path(os.path.join(state_path_root, ".daw-state.json"))):
+    proof = daw_state.proof_ticket_for(state_path_root, ticket)
+    if not os.path.exists(_proof_journal(state_path_root, ticket)):
+        # A ticket's folder that holds a state with history and no journal
+        # had its journal removed: "removed", never "unknown" (#103).
+        state_file = (daw_state.ticket_path(state_path_root, proof) if proof
+                      else daw_state.state_path(state_path_root))
         try:
-            with open(os.path.join(state_path_root, ".daw-state.json"), encoding="utf-8") as fh:
+            with open(state_file, encoding="utf-8") as fh:
                 started = bool((json.load(fh) or {}).get("history"))
         except (OSError, ValueError, AttributeError):
             return None
         return set() if started else None
-    entries = _journal_lines(os.path.join(state_path_root, ".daw-state.json"))
+    entries = _proof_journal_lines(state_path_root, ticket)
     names = {e.get("name") for e in entries
              if isinstance(e, dict) and e.get("record") == "receipt"}
     names.discard(None)
     return names
 
 
-def _receipt_unwitnessed(root, marker_name):
+def _receipts_dir(root, ticket=None):
+    """Where the receipts of `ticket` are: its folder's `receipts/` (#103), or
+    `.daw-sessions/` for a legacy ticket and outside a ticket."""
+    return daw_state.receipts_dir(root, daw_state.proof_ticket_for(root, ticket))
+
+
+def _receipt_unwitnessed(root, marker_name, ticket=None):
     """A receipt on disk that no validator is recorded as having written.
 
     The pre-write hook refuses a Write to `.daw-sessions/`, in every phase. A
@@ -1806,14 +2304,16 @@ def _receipt_unwitnessed(root, marker_name):
     record that outlives deleting the state. `docs/RATIONALE.md` decision 11 is
     the honest version of what a local guard can and cannot promise.
     """
-    witnessed = _receipt_witnesses(root)
+    witnessed = _receipt_witnesses(root, ticket)
     if witnessed is None or marker_name in witnessed:
         return None
-    return ("`.daw-sessions/%s` is on disk and no validator is recorded as having written it. "
+    where = os.path.relpath(os.path.join(_receipts_dir(root, ticket), marker_name),
+                            root).replace(os.sep, "/")
+    return ("`%s` is on disk and no validator is recorded as having written it. "
             "A receipt is written by `validate_*.py` when it PASSES, and writing one by hand "
             "attests to a validation that did not happen. Run the validator for this document. "
             "(If DAW was upgraded mid-ticket, receipts earned before the upgrade carry no record "
-            "either — re-running the validator is the whole fix.)" % marker_name)
+            "either — re-running the validator is the whole fix.)" % where)
 
 
 def _receipt_spent(root, gate, marker_name, ticket=None):
@@ -1827,7 +2327,7 @@ def _receipt_spent(root, gate, marker_name, ticket=None):
     Returns None when there is no journal to read — the same "unknown, never
     empty" rule the witness check uses, for the same reason.
     """
-    entries = _journal_lines(os.path.join(root, ".daw-state.json"))
+    entries = _proof_journal_lines(root, ticket)
     if not entries:
         return None
     spent_at = written_at = None
@@ -1856,8 +2356,46 @@ def _receipt_spent(root, gate, marker_name, ticket=None):
             "again and claim the gate with the new receipt." % gate)
 
 
+# Where each receipt gate's artifact lives and which validator earns it: the
+# receipt's prefix, the validator, and the places looked in, in order, as
+# `(subdir of docs/daw, stem)` for `docs/daw/<subdir>/<stem>-<ticket>.md`. The
+# define gate reads its `rca-` document under `specs/` for a FIX; a FEATURE
+# classified with `what: openspec` defines an OpenSpec change instead
+# (`_define_change`). One table, read by the gates below and by `daw verify`
+# (#105), so the two cannot look in different places.
+RECEIPT_ARTIFACTS = {
+    "define": {"receipt": "prd", "script": "validate_prd.py",
+               "places": (("prd", "prd"), ("prd", "fix"), ("specs", "rca"))},
+    "spec": {"receipt": "spec", "script": "validate_spec.py",
+             "places": (("specs", "spec"), ("specs", "fix"))},
+    "threat": {"receipt": "threat", "script": "validate_threat.py",
+               "places": (("security", "threat"),)},
+    "tests": {"receipt": "tests", "script": "validate_tests.py",
+              "places": (("reports", "tests"),)},
+    "sast": {"receipt": "sast", "script": "validate_sast.py",
+             "places": (("security", "sast"),)},
+    "verify": {"receipt": "verify", "script": "validate_verify.py",
+               "places": (("reports", "verify"),)},
+}
+
+
+def _artifact_row(gate, subdir=None):
+    """`(receipt, subdir, stems, script)` of `gate` from the table, the
+    places under one `subdir` (the define gate has two)."""
+    row = RECEIPT_ARTIFACTS[gate]
+    places = [p for p in row["places"] if subdir is None or p[0] == subdir]
+    return row["receipt"], places[0][0], tuple(stem for _, stem in places), row["script"]
+
+
+# Set by `daw verify` (#105) and by nothing else: it re-runs SAST's validator
+# against the day it is asked on, so an expired suppression fails there, and a
+# receipt earned on an earlier day is not one that day already judged. The
+# gates, run in a session, leave it False and ask for today's receipt.
+ASOF_RECHECKED = False
+
+
 def _receipt_missing(root, state, gate, receipt, subdir, stems, script, artifact,
-                     sealer=None):
+                     sealer=None, path=None, sealed_note=None):
     """One gate, one artifact, one receipt naming that artifact's CURRENT bytes.
 
     Content-hashed on purpose. A receipt keyed on the filename would go on
@@ -1885,8 +2423,7 @@ def _receipt_missing(root, state, gate, receipt, subdir, stems, script, artifact
     if not ticket:
         return None
     tried = ["docs/daw/%s/%s-%s.md" % (subdir, stem, ticket) for stem in stems]
-    path = None
-    for stem, rel in zip(stems, tried):
+    for stem, rel in zip(stems, tried if path is None else ()):
         cand = os.path.join(root, "docs", "daw", subdir, "%s-%s.md" % (stem, ticket))
         if os.path.isfile(cand):
             path = cand
@@ -1925,7 +2462,7 @@ def _receipt_missing(root, state, gate, receipt, subdir, stems, script, artifact
                     % (gate, os.path.relpath(path, root), why, script,
                        os.path.relpath(path, root)))
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
-    marker = os.path.join(root, ".daw-sessions", "%s-validated-%s" % (receipt, digest))
+    marker = os.path.join(_receipts_dir(root, ticket), "%s-validated-%s" % (receipt, digest))
     if os.path.exists(marker):
         # And it has to be a receipt for THIS artifact. The digest is of the
         # content alone, so two tickets whose documents are byte-identical —
@@ -1972,7 +2509,7 @@ def _receipt_missing(root, state, gate, receipt, subdir, stems, script, artifact
         asof = next((ln.split(":", 1)[1].strip() for ln in lines[1:]
                      if ln.split(":", 1)[0].strip().lower() == "asof" and ":" in ln), "")
         today = datetime.date.today().isoformat()
-        if asof and asof != today:
+        if asof and asof != today and not ASOF_RECHECKED:
             return ("the %s gate has a receipt for %s, but it was earned against the date %s and "
                     "today is %s. That date decides which suppressions have expired, so the "
                     "receipt does not say this report passes as of today. Run `python3 "
@@ -1980,7 +2517,7 @@ def _receipt_missing(root, state, gate, receipt, subdir, stems, script, artifact
                     % (gate, os.path.relpath(path, root), asof, today, script,
                        os.path.relpath(path, root), state.get("tier") or "<tier>"))
         if not named or named == os.path.basename(path):
-            unwitnessed = _receipt_unwitnessed(root, os.path.basename(marker))
+            unwitnessed = _receipt_unwitnessed(root, os.path.basename(marker), ticket)
             if unwitnessed:
                 return unwitnessed
             return _receipt_spent(root, gate, os.path.basename(marker),
@@ -1992,6 +2529,8 @@ def _receipt_missing(root, state, gate, receipt, subdir, stems, script, artifact
     # it. One did, one did not, and the user read `DAW blocked this write: DAW:`.
     sealed_too = (" — or the OpenSpec change it names, which its receipt seals with it, "
                   "so the approval was dropped" if sealer is not None and "\0" in text else "")
+    if sealed_note:
+        sealed_too = sealed_note
     return ("the %s gate needs a validation receipt for %s and there is none for its "
             "current content. Run `python3 .daw/scripts/%s %s --tier <tier>` — a "
             "PASSED run writes the receipt. If the %s changed after validating%s, validate "
@@ -2012,26 +2551,108 @@ def _prd_receipt_missing(root, state):
     # neither QUICK-FIX nor FIX could leave DEFINE at all. Measured on a clean
     # install, following the skills' own instructions to the letter.
     if (state.get("tier") or "") == "FIX":
-        return _receipt_missing(root, state, "define", "prd", "specs", ("rca",),
-                                "validate_prd.py", "root cause analysis")
-    return _receipt_missing(root, state, "define", "prd", "prd", ("prd", "fix"),
-                            "validate_prd.py", "PRD")
+        return _receipt_missing(root, state, "define", *_artifact_row("define", "specs"),
+                                "root cause analysis")
+    # A FEATURE whose DEFINE wrote an OpenSpec change instead of a PRD: the
+    # receipt seals every file of the change (`daw_receipt.change_sealed`, the
+    # one definition the validator hashes too), so an edit to any of them —
+    # the proposal or a capability's spec — drops the gate until the change is
+    # validated again. For a ticket classified with `what: openspec` the change
+    # is the only what: a PRD beside it opens nothing. A ticket with no `what`
+    # was classified before, and there a PRD on disk wins, as it always did.
+    ticket = state.get("ticket")
+    try:
+        what = _daw_module("daw_receipt").what_of_state(state)
+    except ImportError:
+        return ("the define gate cannot tell which method ticket %s was classified under: "
+                "daw_receipt.py could not be loaded." % ticket)
+    if what not in (None, "openspec"):
+        return ("the define gate cannot tell which method ticket %s was classified under: its "
+                "`what` is %r, and the helper writes only \"openspec\"." % (ticket, state.get("what")))
+    new_ticket = what == "openspec" and (state.get("tier") or "FEATURE") == "FEATURE"
+    if new_ticket and ticket and _define_change(root, ticket) is None:
+        prd = os.path.join(root, "docs", "daw", "prd", "prd-%s.md" % ticket)
+        return ("the define gate is being claimed for ticket %s, classified with `what: openspec`, "
+                "and it has no OpenSpec change. Its what is the change "
+                "`openspec/changes/%s-<name>/`, written as `daw-create-prd` says%s; then run "
+                "`python3 .daw/scripts/validate_prd.py openspec/changes/%s-<name> --tier FEATURE`."
+                % (ticket, ticket.lower(),
+                   " (the PRD at docs/daw/prd/prd-%s.md is the legacy format and opens nothing "
+                   "for this ticket)" % ticket if os.path.isfile(prd) else "", ticket.lower()))
+    if ticket and (new_ticket or not any(
+            os.path.isfile(os.path.join(root, "docs", "daw", "prd", "%s-%s.md" % (stem, ticket)))
+            for stem in ("prd", "fix"))):
+        found = _define_change(root, ticket)
+        if found is not None:
+            change, why = found
+            if why:
+                return ("the define gate cannot tell which OpenSpec change is ticket %s's: %s."
+                        % (ticket, why))
+            proposal = os.path.join(root, *change.split("/"), "proposal.md")
+
+            def _seal(_path, _text, _root, _change=change):
+                try:
+                    return _daw_module("daw_receipt").change_sealed(_root, _change), None
+                except ImportError:
+                    return _text, "daw_receipt.py, which seals the change, could not be loaded"
+                except ValueError as exc:   # SealError
+                    return _text, str(exc)
+
+            if not os.path.isfile(proposal):
+                return ("the define gate is being claimed for ticket %s and its OpenSpec change "
+                        "%s has no proposal.md. Write it as `daw-create-prd` says, then run "
+                        "`python3 .daw/scripts/validate_prd.py %s --tier <tier>`."
+                        % (ticket, change, change))
+            receipt, subdir, _stems, script = _artifact_row("define", "prd")
+            return _receipt_missing(
+                root, state, "define", receipt, subdir, ("prd",), script,
+                "OpenSpec change", sealer=_seal, path=proposal,
+                sealed_note=" — any file of %s, which the receipt seals whole, so the approval "
+                            "was dropped" % change)
+    return _receipt_missing(root, state, "define", *_artifact_row("define", "prd"), "PRD")
+
+
+def _daw_module(name):
+    """A sibling module of this script (`daw_receipt`, `daw_change`)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    return importlib.import_module(name)
+
+
+def _define_change(root, ticket):
+    """`(change, why_not)` for the ticket's OpenSpec change, or None when it has
+    none. Two changes for one ticket come back with the reason, never a pick;
+    a module that cannot be loaded while a change folder exists fails closed."""
+    try:
+        daw_change = _daw_module("daw_change")
+    except ImportError:
+        base = os.path.join(root, "openspec", "changes")
+        prefix = ticket.lower() + "-"
+        if os.path.isdir(base) and any(n.startswith(prefix) for n in os.listdir(base)):
+            return "openspec/changes/%s*" % prefix, "daw_change.py could not be loaded"
+        return None
+    try:
+        change = daw_change.find_change(root, ticket)
+    except daw_change.ChangeError as why:
+        return "openspec/changes", str(why)
+    return (change, None) if change else None
 
 
 def _spec_receipt_missing(root, state):
     """The spec gate. `spec-` for FEATURE, `fix-` for FIX — the two names the
     PLAN phase emits. The tier is not consulted, so a mislabelled state cannot
     aim the check at the file that happens to be absent."""
-    return _receipt_missing(root, state, "spec", "spec", "specs", ("spec", "fix"),
-                            "validate_spec.py", "spec", sealer=_spec_sealed)
+    return _receipt_missing(root, state, "spec", *_artifact_row("spec"), "spec",
+                            sealer=_spec_sealed)
 
 
 def _spec_sealed(path, text, root):
     """The spec's text and the OpenSpec change it names, as `(text, why_not)`.
 
     `daw_receipt.sealed_text`, the one definition the validator also hashes. It
-    goes by what the SPEC names, never by `.daw/config.yml`: switching the config
-    back to `daw` must not reopen a gate over a change edited after approval.
+    goes by what the SPEC names, never by the ticket's `what` or a setting: a
+    legacy ticket whose spec named a change keeps that change sealed.
     Fails closed when the module cannot be loaded and the spec names a change.
     """
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -2052,15 +2673,14 @@ def _threat_receipt_missing(root, state):
     catalog names rule by rule, so it can carry the same evidence the PRD does.
     That is not the same as proving the analysis is right — the report says
     which rules a parser answered and which the model judged."""
-    return _receipt_missing(root, state, "threat", "threat", "security", ("threat",),
-                            "validate_threat.py", "threat model")
+    return _receipt_missing(root, state, "threat", *_artifact_row("threat"), "threat model")
 
 
 def _verify_receipt_missing(root, state):
     """The verify gate. VERIFY's artifact is the verdict it wrote, and a verdict
     that no longer matches its own bytes is a verdict about a different run."""
-    return _receipt_missing(root, state, "verify", "verify", "reports", ("verify",),
-                            "validate_verify.py", "verification report")
+    return _receipt_missing(root, state, "verify", *_artifact_row("verify"),
+                            "verification report")
 
 
 def _commit_evidence_missing(root, state):
@@ -2072,6 +2692,11 @@ def _commit_evidence_missing(root, state):
     nobody can satisfy honestly — which is the one thing worse than no gate.
     """
     dirty = _git(root, "status", "--porcelain", "--untracked-files=no")
+    # DAW's own folder is not the agent's work (#102): once the pull request is
+    # open, transition.py stops committing it, and what it writes after that
+    # stays in the working tree on purpose.
+    dirty = "\n".join(ln for ln in (dirty or "").splitlines()
+                      if not _in_ticket_folder(ln[2:].strip().strip('"')))
     if not dirty:
         return None                # clean, or git could not answer: never raise here
     # `XY PATH`, and _git already stripped the leading space off the first line —
@@ -2084,22 +2709,71 @@ def _commit_evidence_missing(root, state):
             "only exists on your disk." % (", ".join(names), more))
 
 
+def _in_ticket_folder(rel):
+    """Is this repo-relative path inside DAW's tickets folder (`daw/tickets/`)?"""
+    rel = (rel or "").replace(os.sep, "/").lstrip("./") if rel else ""
+    if " -> " in rel:
+        rel = rel.split(" -> ", 1)[1]
+    return rel == daw_state.TICKETS or rel.startswith(daw_state.TICKETS + "/")
+
+
+def _is_ticket_record(rel):
+    """`daw/tickets/<ID>.md`: a ticket record's path (#106), not a ticket's
+    state folder (`daw/tickets/<ID>/`)."""
+    parts = (rel or "").replace(os.sep, "/").lstrip("./").split("/")
+    return (len(parts) == 3 and "/".join(parts[:2]) == daw_state.TICKETS
+            and parts[2].endswith(".md") and parts[2] != ".md")
+
+
+def ticket_folder_write_denied(target, root):
+    """A write by the agent inside `daw/tickets/` (#102). Refused in every phase.
+
+    The folder is DAW's to write — `transition.py --write` is its one writer —
+    and the agent's to commit. An edit there is an edit of the state the gates
+    read, which no tool call may make.
+    """
+    if _outside_repo(target, root):
+        return None
+    rel = os.path.relpath(target, root).replace(os.sep, "/")
+    if _is_ticket_record(rel):
+        return (
+            f"`{rel}` is a ticket record (#106), and `daw new` writes it: the agent never "
+            "writes one. A ticket's ID and its record come from "
+            "`python3 .daw/scripts/daw.py new --tier <TIER> --title \"<title>\"`, which pushes "
+            "the record to the registry branch `daw/tickets`; an existing ticket is named by "
+            "its ID."
+        )
+    if not _in_ticket_folder(rel):
+        return None
+    # Its receipts, journal and history by name (#103): the proof a clone reads.
+    proof = daw_state.daw_only_reason(rel)
+    if proof:
+        return proof
+    return (
+        f"`{rel}` is the ticket's state, and DAW writes it: the agent never edits it, as it "
+        "never edited the state file before. Move the ticket with "
+        "`.daw/scripts/transition.py --write` (`--to`, `--claim` or `--block`), which validates "
+        "the step and commits the folder."
+    )
+
+
 def _tests_receipt_missing(root, state):
     """The tests gate.
 
-    DAW does not run your suite and this receipt does not claim it did. What it
-    attests is the REPORT of the run: the runner and the exact command named, the
+    This receipt does not claim DAW ran the suite. DAW runs it only through
+    `tests.local` (`daw test red|green <block>`, #114), whose receipts
+    `red_receipt_missing` and F-VER-07 read. What this one attests is the REPORT
+    of the model's run: the runner and the exact command named, the
     counts adding up, every failure identified, three coverage numbers against a
     floor quoted from the project rather than chosen by the report, every skip
-    explained. `docs/RATIONALE.md` decision 16 refused a receipt that would mean
-    DAW running the suite — it still refuses that, because it is still true.
+    explained. `docs/RATIONALE.md` decision 16 records why this receipt is about
+    the report, and how #114 added the runs beside it rather than in it.
 
     What the refusal covered for was the sentence underneath: `tests: true`, on a
     run nobody could reproduce, with no numbers and no names. That is what this
     replaces.
     """
-    return _receipt_missing(root, state, "tests", "tests", "reports", ("tests",),
-                            "validate_tests.py", "test report")
+    return _receipt_missing(root, state, "tests", *_artifact_row("tests"), "test report")
 
 
 def _pr_evidence_missing(root, state):
@@ -2113,9 +2787,9 @@ def _pr_evidence_missing(root, state):
     Three states, distinguished rather than blurred:
 
     - **No remote, or a detached HEAD.** There is no pull request to have.
-    - **`gh` answers about this branch.** Open or merged is the claim; anything
-      else is not.
-    - **Anything else** — `gh` missing, unauthenticated, offline, rate-limited,
+    - **The forge answers about this branch** (`gh`, or `az` on Azure DevOps,
+      through `forge.py`). Open or merged is the claim; anything else is not.
+    - **Anything else** — the CLI missing, unauthenticated, offline, rate-limited,
       no default remote in a fork, authenticated to an account without access —
       is NOT a verdict, and this falls back to the model's record. A guard that
       says "the forge has none" because the network was down asserts a fact it
@@ -2146,31 +2820,20 @@ def _pr_evidence_missing(root, state):
     branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD")
     if not branch or branch == "HEAD":
         return None                                   # detached: not a branch that has a PR
-    # `gh pr list --head`, never `gh pr view <branch>`. `view` takes a number, a
-    # URL *or* a branch, so a branch named after a ticket number — `123`, which
-    # is how plenty of teams name them — resolved to whatever PR #123 happens to
-    # be, in any state, on any topic, and opened the gate.
-    try:
-        out = subprocess.run(["gh", "pr", "list", "--head", branch, "--state", "all",
-                              "--json", "number,state"],
-                             cwd=root, capture_output=True, text=True, timeout=15,
-                             stdin=subprocess.DEVNULL)
-    except Exception:
-        return None                                   # gh absent or unusable: not a verdict
-    if out.returncode != 0:
+    # The provider asks by head branch (`gh pr list --head`, never `gh pr view
+    # <branch>`, which resolved a branch named `123` to PR #123) and normalizes
+    # what it hears; what counts is decided here, for every forge alike.
+    prs = _forge_ask("pr_list_by_head", root, branch)
+    if prs is _NO_VERDICT:
         # An error is not an answer. Offline, rate-limited, unauthenticated, a
-        # fork with no default remote — every one of those used to be read as
-        # "the branch has no pull request", because the code tested the exit
-        # code instead of what it said.
-        return None
-    try:
-        prs = json.loads(out.stdout or "[]")
-    except ValueError:
+        # fork with no default remote, a CLI that is not installed — every one
+        # of those used to be read as "the branch has no pull request", because
+        # the code tested the exit code instead of what it said.
         return None
     # A pull request that was closed without merging is not a pull request that
     # was opened for this work in any sense the closeout means. `state` was
     # already being requested from the API and then thrown away.
-    live = [p for p in prs if str(p.get("state", "")).upper() in ("OPEN", "MERGED")]
+    live = [p for p in prs if p.get("state") in ("OPEN", "MERGED")]
     if live:
         # Earned: remember WHICH pull request, so every later re-check — the
         # closeout edge, a resume — asks the forge about this PR by number
@@ -2184,6 +2847,11 @@ def _pr_evidence_missing(root, state):
             except OSError:
                 pass                     # never fail a claim over bookkeeping
         return None
+    if any(p.get("state") is None for p in prs):
+        # A state the provider could not map (Azure's `completed` with a merge
+        # that did not succeed) is not closed: it is unknown, and unknown is
+        # no verdict, never "the forge has none".
+        return None
     closed = " (there is a CLOSED one, which is not the same thing)" if prs else ""
     return ("the pr gate says a pull request was opened for `%s`, and the forge has none%s. "
             "Open it, or close this ticket without claiming the gate — a PR that only exists "
@@ -2191,6 +2859,25 @@ def _pr_evidence_missing(root, state):
 
 
 _NO_VERDICT = object()
+
+
+def _forge_ask(question, root, *args):
+    """`forge.<question>(root, *args)`, with its NO_VERDICT read as ours.
+
+    `forge.py` picks the provider (`gh` or `az`) and normalizes the answer; a
+    forge that cannot be asked, or a module that cannot be loaded, is no
+    verdict, never "no pull request".
+    """
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import forge
+    except ImportError:
+        return _NO_VERDICT
+    try:
+        answer = getattr(forge, question)(root, *args)
+    except Exception:
+        return _NO_VERDICT
+    return _NO_VERDICT if answer is forge.NO_VERDICT else answer
 
 
 def _pr_receipt_path(root, ticket):
@@ -2201,7 +2888,7 @@ def _pr_receipt_path(root, ticket):
 
 def _pr_by_number_missing(root, ticket, rec):
     """The receipt's PR, asked about at the forge. Returns None (pass), a
-    refusal, or _NO_VERDICT when gh cannot answer — the same three states the
+    refusal, or _NO_VERDICT when the forge cannot answer — the same three states the
     branch-based check distinguishes, for the same reason.
 
     The forge stays the authority: the receipt only says WHERE to ask. A forged
@@ -2209,29 +2896,19 @@ def _pr_by_number_missing(root, ticket, rec):
     branch a PR was opened from names the ticket it was opened for, and that is
     the naming convention every branch in this method carries.
     """
-    try:
-        out = subprocess.run(["gh", "pr", "view", str(rec.get("number")),
-                              "--json", "state,headRefName"],
-                             cwd=root, capture_output=True, text=True, timeout=15,
-                             stdin=subprocess.DEVNULL)
-    except Exception:
+    pr = _forge_ask("pr_view", root, rec.get("number"))
+    if pr is _NO_VERDICT:
         return _NO_VERDICT
-    if out.returncode != 0:
-        return _NO_VERDICT
-    try:
-        pr = json.loads(out.stdout or "{}")
-    except ValueError:
-        return _NO_VERDICT
-    if not isinstance(pr, dict) or not pr.get("state") or not pr.get("headRefName"):
-        return _NO_VERDICT               # not the shape `gh pr view` answers with
-    head = str(pr.get("headRefName") or "")
-    if ticket.lower() not in head.lower():
+    head = str(pr.get("head") or "")
+    if not _branch.ticket_names_branch(ticket, head):
         return ("the pr gate's receipt points at PR #%s, whose branch `%s` does not name "
                 "ticket %s. A receipt for another ticket's pull request is not evidence for "
                 "this one; open this ticket's PR and earn the gate against it."
                 % (rec.get("number"), head, ticket))
-    if str(pr.get("state", "")).upper() in ("OPEN", "MERGED"):
+    if pr.get("state") in ("OPEN", "MERGED"):
         return None
+    if pr.get("state") is None:
+        return _NO_VERDICT               # a state the provider could not map
     return ("the pr gate was earned against PR #%s and the forge now says it is %s. A closed, "
             "unmerged pull request is not the one this ticket shipped on; open it again or "
             "close the ticket without claiming the gate."
@@ -2254,8 +2931,7 @@ def _sast_receipt_missing(root, state):
     and a `sast` gate that turned true because the model said the reading went
     well.
     """
-    return _receipt_missing(root, state, "sast", "sast", "security", ("sast",),
-                            "validate_sast.py", "SAST report")
+    return _receipt_missing(root, state, "sast", *_artifact_row("sast"), "SAST report")
 
 
 # Which validator earns which gate. The refusal above names it, because "gate
@@ -2303,23 +2979,61 @@ def journal_path(state_path):
     next write starts from a blank IDLE and every rule that compares old to new
     has nothing to compare. That is not hypothetical — it is how a model, told
     to repair a state it could not legally repair, got out: `rm -f
-    .daw-state.json`, then a fresh history of its own. The run's real history
+    <the state file>`, then a fresh history of its own. The run's real history
     was gone, and no check anywhere noticed.
 
     Written by the hook, never by the model, and only ever appended to.
+
+    A ticket's journal is its folder's `journal.jsonl` (#103), committed with
+    it, so a clone of the branch holds the record its gates are judged by.
+    A legacy state, and the CLASSIFY file, keep the root's.
     """
-    return os.path.join(os.path.dirname(os.path.abspath(state_path)), ".daw-journal.jsonl")
+    kind, ticket = daw_state.kind_of(state_path)
+    root = daw_state.root_of(state_path)
+    if kind == "ticket":
+        return daw_state.ticket_journal_path(root, ticket)
+    return daw_state.journal_path(root)
+
+
+def _journal_scope(state_path, lines):
+    """The journal lines that belong to the state at `state_path` (#102).
+
+    A legacy state reads the whole journal, as it always did. A ticket file
+    reads the lines that carry its own ticket: its history is its own, and two
+    tickets of one checkout share the journal. The CLASSIFY file is local and
+    short-lived, and is journalled once it becomes the ticket's file.
+    """
+    kind, ticket = daw_state.kind_of(state_path)
+    if kind == "legacy":
+        return lines
+    if kind == "classify":
+        return []
+    return [e for e in lines if isinstance(e, dict) and e.get("ticket") == ticket]
 
 
 def _journal_lines(state_path):
     """Every well-formed object in the journal, transitions and gate snapshots
     alike. The two are told apart by shape and never by position.
     """
+    return _journal_scope(state_path, _journal_lines_all(state_path))
+
+
+def _journal_lines_all(state_path):
+    path = journal_path(state_path)
+    if (not os.path.lexists(path) and daw_state.kind_of(state_path)[0] == "ticket"):
+        # A ticket's folder with no journal of its own: a ticket opened before
+        # #103, whose records are in the root journal, or a folder that was
+        # erased whole, which the root journal's mirror lines still name.
+        path = daw_state.journal_path(daw_state.root_of(state_path))
+    return _read_journal_file(path)
+
+
+def _read_journal_file(path):
     out = []
-    if _not_a_regular_file(journal_path(state_path)):
+    if _not_a_regular_file(path):
         return out              # named by _check_state_not_erased, which refuses
     try:
-        with open(journal_path(state_path), "rb") as fh:
+        with open(path, "rb") as fh:
             raw = fh.read()
     except OSError:
         return out
@@ -2327,7 +3041,7 @@ def _journal_lines(state_path):
     # raises `UnicodeDecodeError` from the ITERATION, not from `json.loads`, so
     # it escaped both handlers here — one stray byte anywhere in the journal came
     # out of the hook as a traceback, and every write in the repository was
-    # refused for it, permanently, with the refusal naming `.daw-state.json`: a
+    # refused for it, permanently, with the refusal naming the state file: a
     # file with nothing wrong in it. `_journal_undecodable` is what turns that
     # into something a person can act on.
     for line in raw.split(b"\n"):
@@ -2531,6 +3245,30 @@ def _lock(fh):
         pass
 
 
+def _now_at():
+    """The moment a journal record is written, from the clock transitions use.
+
+    One clock (`daw_receipt.now_iso`), so `daw report` subtracts readings of the
+    same thing. Imported late, like the seal, so a validator that cannot load
+    its sibling still writes the record — stamped by the same formula.
+    """
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import daw_receipt
+        return daw_receipt.now_iso()
+    except Exception:                                         # noqa: BLE001
+        return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _stamp(line):
+    """`at` on a record that is not a transition. A transition copied from the
+    history keeps its own `timestamp` and nothing else: it is the history, byte
+    for byte, and `_check_state_not_erased` counts it as such."""
+    if isinstance(line, dict) and not ("from" in line and "to" in line) and "at" not in line:
+        line = dict(line, at=_now_at())
+    return line
+
+
 def _journal_append(state_path, lines):
     """Best effort by design: a journal that cannot be written must not block a
     legal pipeline, it only costs the extra guarantee.
@@ -2541,7 +3279,7 @@ def _journal_append(state_path, lines):
         with open(journal_path(state_path), "a", encoding="utf-8") as fh:
             _lock(fh)
             for line in lines:
-                fh.write(json.dumps(line, sort_keys=True) + "\n")
+                fh.write(daw_worker.journal_line(_stamp(line)) + "\n")
     except (OSError, TypeError, ValueError):
         pass
 
@@ -2554,7 +3292,7 @@ def record_journal(state_path):
     IS rather than what was about to be.
     """
     try:
-        if not os.path.exists(state_path):
+        if not os.path.exists(state_path) or daw_state.kind_of(state_path)[0] == "classify":
             return
         with open(state_path, encoding="utf-8") as fh:
             state = json.load(fh) or {}
@@ -2585,6 +3323,7 @@ def record_journal(state_path):
                         recorded.append(json.loads(line))
                     except ValueError:
                         continue
+            recorded = _journal_scope(state_path, recorded)
             known = len([e for e in recorded
                          if isinstance(e, dict) and "from" in e and "to" in e])
             snaps = [e.get("gates") for e in recorded
@@ -2630,9 +3369,182 @@ def record_journal(state_path):
                               "ticket": state.get("ticket"),
                               "phase": phase_now})
             for line in lines:
-                fh.write(json.dumps(line, sort_keys=True) + "\n")
+                fh.write(daw_worker.journal_line(_stamp(line)) + "\n")
     except (OSError, TypeError, ValueError):
         pass
+    if daw_state.kind_of(state_path)[0] == "ticket":
+        _mirror_transitions(state_path, history)
+        write_history(state_path)
+
+
+def _mirror_transitions(state_path, history):
+    """One local line per transition of a ticket, in the root journal (#103).
+
+    The ticket's own journal is the authority, and it lives in the folder —
+    so deleting the folder deletes it too. The mirror is what still tells
+    THIS machine that the ticket existed and was not closed
+    (`daw_state.erased_ticket`, `closed_in_journal`). Local and ignored:
+    a clone has none, and judges by what its branch committed.
+    """
+    kind, ticket = daw_state.kind_of(state_path)
+    root_journal = daw_state.journal_path(daw_state.root_of(state_path))
+    try:
+        with open(root_journal, "a+", encoding="utf-8") as fh:
+            _lock(fh)
+            fh.seek(0)
+            seen = []
+            for line in fh:
+                try:
+                    e = json.loads(line) if line.strip() else None
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and e.get("ticket") == ticket and "from" in e and "to" in e:
+                    seen.append(e)
+            for entry in history:
+                if not (isinstance(entry, dict) and "from" in entry and "to" in entry):
+                    continue
+                if entry.get("ticket") != ticket or any(_same_entry(entry, e) for e in seen):
+                    continue
+                fh.write(daw_worker.journal_line(entry) + "\n")
+                seen.append(entry)
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+# ── history.md: the journal, readable (#103) ─────────────────────────────────
+
+HISTORY_HEADER = ("# History of {ticket}\n\n"
+                  "Written by DAW from `journal.jsonl` at every transition; never edit it. "
+                  "Any difference from the journal is refused.\n\n")
+
+
+def _mode_of(entry):
+    """How an edge was taken: `minimal` when nobody was asked, else `attended`."""
+    return "minimal" if entry.get("autonomy") == "minimal" else "attended"
+
+
+def render_history(state_path):
+    """`history.md` as the ticket's journal says it: one line per transition,
+    `- <at> · <from> → <to> · <by> · <mode>`. None when the journal records
+    no transition (nothing to show, and nothing to compare)."""
+    kind, ticket = daw_state.kind_of(state_path)
+    if kind != "ticket":
+        return None
+    entries = _journal_entries(state_path)
+    if not entries:
+        return None
+    lines = ["- %s · %s → %s · %s · %s" % (e.get("timestamp") or e.get("at") or "?",
+                                            e.get("from"), e.get("to"),
+                                            e.get("by") or "unknown", _mode_of(e))
+             for e in entries]
+    return HISTORY_HEADER.format(ticket=ticket) + "\n".join(lines) + "\n"
+
+
+def write_history(state_path):
+    """Regenerate the ticket's `history.md` from its journal. Best effort, like
+    every journal write: the hooks refuse a history that disagrees, so a
+    missed write is caught, never trusted."""
+    text = render_history(state_path)
+    if text is None:
+        return
+    kind, ticket = daw_state.kind_of(state_path)
+    path = daw_state.history_path(daw_state.root_of(state_path), ticket)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def history_disagrees(state_path):
+    """The refusal when `history.md` says something its journal does not, or
+    None. Rendered again in memory and compared line by line; a missing file,
+    while the journal holds transitions, is a difference too."""
+    want = render_history(state_path)
+    if want is None:
+        return None
+    kind, ticket = daw_state.kind_of(state_path)
+    path = daw_state.history_path(daw_state.root_of(state_path), ticket)
+    rel = "%s/%s/%s" % (daw_state.TICKETS, ticket, daw_state.HISTORY)
+    if not os.path.lexists(journal_path(state_path)) and not os.path.lexists(path):
+        # A ticket opened before #103: its transitions are in the root journal,
+        # and neither `journal.jsonl` nor `history.md` was ever written, so no
+        # branch holds one to restore. Its next transition writes both; until
+        # then there is no view to disagree with.
+        return None
+    try:
+        # Text mode reads CRLF (a checkout with `core.autocrlf`) as LF.
+        with open(path, encoding="utf-8") as fh:
+            have = fh.read()
+    except (OSError, UnicodeDecodeError):
+        have = None
+    if have == want:
+        return None
+    if have is None:
+        return ("`%s` is missing, and the ticket's journal records %d transition(s). It is DAW's "
+                "readable view of `journal.jsonl`, rewritten at every transition; a person "
+                "restores it from the branch (`git checkout HEAD -- %s`)."
+                % (rel, len(_journal_entries(state_path)), rel))
+    want_lines, have_lines = want.splitlines(), have.splitlines()
+    for n in range(max(len(want_lines), len(have_lines))):
+        a = want_lines[n] if n < len(want_lines) else None
+        b = have_lines[n] if n < len(have_lines) else None
+        if a != b:
+            break
+    else:
+        n = len(want_lines)             # only line endings differ
+        a = b = None
+    return ("`%s` disagrees with the ticket's journal at line %d: it says %s where "
+            "`journal.jsonl` says %s. It is DAW's readable view of the journal and is never "
+            "edited by hand, so it can never say what the journal does not; a person restores "
+            "it from the branch (`git checkout HEAD -- %s`)."
+            % (rel, n + 1, json.dumps(b, ensure_ascii=False) if b is not None else "nothing",
+               json.dumps(a, ensure_ascii=False) if a is not None else "nothing", rel))
+
+
+def _journal_prefix_rewritten(state_path):
+    """The refusal when a ticket's `journal.jsonl` no longer starts with the
+    copy committed at HEAD, or None. Append-only means the committed lines
+    stay as they are: a record removed or edited (a `spent` one, say) is a
+    rewritten prefix, whatever it was for."""
+    kind, ticket = daw_state.kind_of(state_path)
+    if kind != "ticket":
+        return None
+    root = daw_state.root_of(state_path)
+    rel = "%s/%s/%s" % (daw_state.TICKETS, ticket, daw_state.TICKET_JOURNAL)
+    try:
+        r = subprocess.run(["git", "-C", root, "show", "HEAD:" + rel],
+                           capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0 or not r.stdout:
+        return None                     # not committed yet: nothing to compare
+    try:
+        with open(journal_path(state_path), "rb") as fh:
+            have = fh.read()
+    except OSError:
+        have = b""
+    # Compared without `\r`: a checkout with `core.autocrlf` writes CRLF over
+    # the committed LF, and that is git's rendering, not a rewritten record.
+    if have.replace(b"\r\n", b"\n").startswith(r.stdout.replace(b"\r\n", b"\n")):
+        return None
+    return ("`%s` no longer starts with the copy committed on this branch: a record DAW "
+            "wrote was removed or changed. The journal is append-only; a person restores it "
+            "(`git checkout HEAD -- %s`) and tells the user what happened." % (rel, rel))
+
+
+def _check_ticket_proof(state_path):
+    """What the hooks ask of a ticket's folder before anything else (#103):
+    `history.md` says what the journal says, and the journal kept its
+    committed lines."""
+    if daw_state.kind_of(state_path)[0] != "ticket" or not os.path.exists(state_path):
+        return
+    reason = history_disagrees(state_path) or _journal_prefix_rewritten(state_path)
+    if reason:
+        raise Block(reason)
 
 
 def _same_entry(a, b):
@@ -2661,7 +3573,7 @@ def _check_state_not_erased(state_path):
             f"{damaged} line(s) of `.daw-journal.jsonl` cannot be read as text. That file is the "
             "record the history is checked against, so a line nobody can read is a transition "
             "nobody can rule out — and this refusal is about the JOURNAL, not about "
-            "`.daw-state.json`, which may be perfectly fine. Restore the journal from a backup, "
+            f"`{daw_state.display(state_path)}`, which may be perfectly fine. Restore the journal from a backup, "
             "or if you accept losing the tamper-evidence for this run, remove the unreadable "
             "lines yourself and tell the user you did."
         )
@@ -2669,11 +3581,15 @@ def _check_state_not_erased(state_path):
     if not recorded:
         return
     if not os.path.exists(state_path):
+        _kind, _ticket = daw_state.kind_of(state_path)
+        how = (f"a person restores it from its branch (`git checkout HEAD -- daw/tickets/{_ticket}/`)"
+               if _kind == "ticket" else
+               "a backup, or rebuild it from .daw-journal.jsonl; `git checkout` cannot restore a "
+               "gitignored file")
         raise Block(
-            f".daw-state.json is gone, but {len(recorded)} transition(s) were recorded for this "
+            f"{daw_state.display(state_path)} is gone, but {len(recorded)} transition(s) were recorded for this "
             "repo. Deleting the state does not start a clean run, it destroys the history of the "
-            "one in progress — restore it (a backup, or rebuild it from .daw-journal.jsonl; "
-            "`git checkout` cannot restore a gitignored file) and tell the user what happened."
+            f"one in progress — restore it ({how}) and tell the user what happened."
         )
     try:
         with open(state_path, encoding="utf-8") as fh:
@@ -2685,7 +3601,7 @@ def _check_state_not_erased(state_path):
         # the two: this check bailed to "unreadable is the other check's
         # business", and that check reads a blank file as a fresh IDLE, because
         # a fresh install genuinely leaves an empty state file behind. So
-        # truncating the state — `: > .daw-state.json`, or any editor saving an
+        # truncating the state — `: > <the state file>`, or any editor saving an
         # empty buffer — produced a repository at IDLE with no ticket and no
         # history, and a write to product source that DEFINE had just refused
         # went through.
@@ -2710,7 +3626,7 @@ def _check_state_not_erased(state_path):
     seen = recorded
     if len(history) < len(seen):
         raise Block(
-            f".daw-state.json holds {len(history)} history entries but {len(seen)} distinct "
+            f"{daw_state.display(state_path)} holds {len(history)} history entries but {len(seen)} distinct "
             "transitions were recorded for this repo. History is append-only: a shorter one "
             "means entries were dropped, not that the run got simpler. Restore the state and "
             "tell the user."
@@ -2735,9 +3651,20 @@ def _read_state_or_refuse(state_path):
             raise ValueError("the state is not a JSON object")
     except (OSError, ValueError) as exc:
         raise Block(
-            f".daw-state.json exists but cannot be read ({exc}). Restore it from the last "
-            "good version and redo the transition with the write tool."
+            f"{daw_state.display(state_path)} exists but cannot be read ({exc}). Restore it from "
+            "the last good version and redo the transition with the write tool."
         )
+    # A ticket's file is checked against daw/state.schema.json before any rule
+    # below reads it (#102): a file that breaks it is corrupt state, the same
+    # stop as a file that does not parse.
+    if text.strip() and daw_state.kind_of(state_path)[0] != "legacy":
+        try:
+            daw_state.load(state_path)
+        except daw_state.Corrupt as exc:
+            raise Block(
+                f"{exc}. That is corrupt state: restore it from the last good version (`git "
+                "checkout` of the ticket's folder, or the last commit DAW made of it)."
+            )
     return text, parsed
 
 
@@ -2793,6 +3720,140 @@ def _method_write_denied(target, method, repo=None):
     )
 
 
+# ── The owner of a ticket (#104) ─────────────────────────────────────────────
+
+_TRANSITION_WRITE = re.compile(r"transition\.py\b")
+_LEASE_CMD = re.compile(r"\bdaw(?:\.py)?\s+(take|release)\b((?:\s+\S+)*)")
+# What separates the commands of one shell line: `;`, `&&`, `||`, `|`, `&`, a
+# newline, a subshell's parentheses and backticks. Split even inside quotes, so
+# a `bash -c "…; …"` is judged part by part too. A redirection's `&` (`2>&1`,
+# `&>`) separates nothing.
+_COMMAND_PARTS = re.compile(r"&&|\|\||(?<![<>])&(?!>)|[;|\n()`]")
+_RESUME_FLAG = re.compile(r"--resume(?:=|\s+)([A-Za-z0-9._-]+)")
+# The flags of `daw take` and `daw release` that take a value: the word after one
+# is its value, never the ticket (`release --session X FEAT-007` named X).
+_LEASE_VALUE_FLAGS = ("--session", "--repo")
+
+
+def _lease_args(words):
+    """A `daw take|release`'s arguments: its positional words, and its flags' values.
+
+    argparse takes `--session X`, `--session=X` and any unambiguous prefix of
+    the flag (`--sess X`) alike, so the hook reads all three the same way.
+    """
+    out, values, pending = [], {}, None
+    for word in words:
+        word = word.strip("'\"")
+        if pending:
+            values[pending], pending = word, None
+            continue
+        if word.startswith("-"):
+            name, eq, value = word.partition("=")
+            flag = next((f for f in _LEASE_VALUE_FLAGS if len(name) > 2 and f.startswith(name)),
+                        None)
+            if flag and eq:
+                values[flag] = value
+            elif flag:
+                pending = flag
+            continue
+        out.append(word)
+    return out, values
+
+
+def owner_refusal(repo, command, session_id, now=None):
+    """The hooks' refusal of a ticket's move by a session that is not its owner.
+
+    `transition.py --write` and `daw release` are refused when the ticket's
+    committed `state.json` names an owner whose session is not this one (the
+    ticket's local branch, else origin's as last fetched), `daw take` and
+    `daw release` with `--session X` when X is not this session, and a
+    `daw release` that names no session. A ticket nobody owns is
+    judged as before (#104, B1), and an event that names no session is not
+    judged here. The heartbeat is read as last fetched: a hook does not reach
+    the network. None, or the reason with the remedies.
+    """
+    if not isinstance(command, str) or not session_id or not repo:
+        return None
+    # Every part of a compound command is judged on its own: a `daw take` first
+    # must not let a `transition.py --write` after it go unjudged.
+    for part in _COMMAND_PARTS.split(command):
+        reason = _owner_refusal_one(repo, part, session_id, now)
+        if reason:
+            return reason
+    # The split does not read quotes, so a separator inside a quoted argument
+    # (`--action 'done (all green)' --write`) puts `transition.py` and its
+    # `--write` in different parts. The whole line is judged for a write too.
+    return _owner_refusal_one(repo, command, session_id, now, writes_only=True)
+
+
+def _owner_refusal_one(repo, command, session_id, now, writes_only=False):
+    """owner_refusal for one simple command, no `;`, `&&`, `||` or pipe in it.
+
+    `writes_only` judges only a `transition.py --write`, for the whole line.
+    """
+    import daw_lease
+    session = daw_lease.safe_session(session_id)
+    ticket, verb = None, None
+    lease = None if writes_only else _LEASE_CMD.search(command)
+    if lease:
+        verb = lease.group(1)
+        words, values = _lease_args(lease.group(2).split())
+        named = values.get("--session")
+        if named is not None and daw_lease.safe_session(named) != session:
+            return ("`daw %s --session %s` names a session that is not this one (%s): a "
+                    "ticket is %s by the session that works it, with the id the session "
+                    "start printed." % (verb, daw_lease._clean(named), session,
+                                        "taken" if verb == "take" else "released"))
+        if verb == "take":
+            return None
+        ticket = next((w for w in words if daw_state.ticket_id_ok(w)), None)
+    elif _TRANSITION_WRITE.search(command) and "--write" in command:
+        resume = _RESUME_FLAG.search(command)
+        if resume:
+            ticket = resume.group(1)
+        else:
+            kind, _, ticket = daw_state.resolve(repo)[:3]
+            if kind != "ticket":
+                return None
+    if not daw_state.ticket_id_ok(ticket):
+        return None
+    # The ticket's own branch when the command names it, local or origin's as
+    # last fetched (a clone with no local branch of it); else this checkout.
+    ref = daw_lease.ticket_ref(repo, ticket) \
+        if (lease or _RESUME_FLAG.search(command)) else None
+    owner = daw_lease.owner_at(repo, ref or "HEAD", ticket)
+    if not owner or owner.get("session") == session:
+        if verb == "release" and named is None:
+            return ("`daw release %s` names no session: a ticket is released by the session "
+                    "that owns it, with `--session %s`." % (ticket, session))
+        return None
+    _, beat = daw_lease.local_heartbeat(repo, ticket)
+    now = daw_lease.real_clock() if now is None else now
+    return ("this session (%s) does not own the ticket. %s"
+            % (session, daw_lease.refusal(ticket, owner, beat, now)))
+
+
+def run_scope_denied(root, state_path, state_real, targets, lexicals, tool_name, tool_input):
+    """The refusal for a write a run (#110) may not make, or None: a target
+    under another ticket's folder, a write while the ticket is in a phase
+    other than the run's, or a state write that appends an arrow of another
+    ticket or out of another phase (`daw_state.run_scope_reason`)."""
+    for target, lexical in zip(targets, lexicals):
+        for path in (target, lexical):
+            reason = daw_state.run_scope_reason(root, path=path)
+            if reason:
+                return reason
+    old_text, old_state = _read_state_or_refuse(state_path)
+    phase = old_state.get("phase", IDLE)
+    if state_real in targets:
+        new_state = _parse_new_state(_reconstruct_new_text(tool_name, tool_input, old_text))
+        if len(new_state.get("history") or []) > len(old_state.get("history") or []):
+            moved = new_state.get("ticket") or old_state.get("ticket")
+            return daw_state.run_scope_reason(
+                root, transition=(moved, phase, new_state.get("phase", IDLE)))
+    return daw_state.run_scope_reason(root, phase=phase)
+
+
 def decide_pre(state_path, graph_path, tool_name, tool_input, paths, repo=None, raw_tool=None,
                method=None):
     """PreToolUse: judge a pending write. `paths` is every path the event names.
@@ -2801,7 +3862,7 @@ def decide_pre(state_path, graph_path, tool_name, tool_input, paths, repo=None, 
     carrying a harmless `file_path` next to the real `path` bought a free write
     while the gate looked at the decoy.
     """
-    root = os.path.realpath(repo) if repo else os.path.dirname(os.path.realpath(state_path))
+    root = os.path.realpath(repo) if repo else os.path.realpath(daw_state.root_of(state_path))
     state_real = os.path.realpath(state_path)
 
     named = [pth for pth in paths if isinstance(pth, str) and pth]
@@ -2879,13 +3940,27 @@ def decide_pre(state_path, graph_path, tool_name, tool_input, paths, repo=None, 
             and all(_outside_repo(lex, root) for lex in lexicals)):
         return None
 
+    # A run (#110) is held to its ticket and its phase before anything else is
+    # asked of the write: outside a run this is a no-op.
+    if writing and daw_state.run_scope() is not None:
+        reason = run_scope_denied(root, state_path, state_real, targets, lexicals,
+                                  tool_name, tool_input)
+        if reason:
+            return reason
+
     # Judge the source guard on every target that is NOT the state file, always.
     # Returning early once the state was recognised meant an envelope naming the
     # state alongside the real target bought a write that nothing looked at —
     # the mirror image of the decoy this function was written to close.
     _, disk = _read_state_or_refuse(state_path)
+    _check_ticket_proof(state_path)
     phase = disk.get("phase", IDLE)
     for target, lexical in zip(targets, lexicals):
+        if writing:
+            reason = (ticket_folder_write_denied(target, root)
+                      or ticket_folder_write_denied(lexical, root))
+            if reason:
+                return reason
         if target == state_real:
             continue
         if not writing:
@@ -2906,6 +3981,9 @@ def decide_pre(state_path, graph_path, tool_name, tool_input, paths, repo=None, 
         if reason:
             return reason
         reason = quickfix_scope_denied(target, root, disk)
+        if reason:
+            return reason
+        reason = red_receipt_missing(target, root, disk)
         if reason:
             return reason
         reason = sealed_artifact_denied(target, root, disk)
@@ -2970,6 +4048,15 @@ def decide_pre(state_path, graph_path, tool_name, tool_input, paths, repo=None, 
             if reason:
                 return reason
             reason = family_split_pause_missing(root, old_state, new_state)
+            if reason:
+                return reason
+            reason = config_record_missing(root, old_state, new_state)
+            if reason:
+                return reason
+            reason = what_missing(root, old_state, new_state)
+            if reason:
+                return reason
+            reason = _check_ticket_registered(root, old_state, new_state, state_path)
             if reason:
                 return reason
             _record_arrow(root)
@@ -3133,10 +4220,20 @@ def goback_gate(root, old_state, new_state, graph):
             sealed = None
         if sealed == hashlib.sha256(text.strip().encode("utf-8")).hexdigest():
             return None
+        # …or `daw unpark <ID> --approve` approved these exact bytes (#109):
+        # the journal's approval carries the proposal's digest, so approving
+        # one question never passes another.
+        _ticket = new_state.get("ticket") or old_state.get("ticket")
+        if daw_state.ticket_id_ok(_ticket):
+            import daw_park
+            if daw_park.approved(root, _ticket, text):
+                return None
         return (
             "this go-back proposal is a question ('ask:'), and the question has not been in "
             "front of the user yet — or changed after it was. Show it, END YOUR TURN, and take "
-            "%s -> %s with their answer in hand; the seal is written when they speak. Executing "
+            "%s -> %s with their answer in hand; the seal is written when they speak, or park it "
+            "with `daw park <ID> --go-back` and take the edge once `daw unpark <ID> --approve` "
+            "approved it. Executing "
             "the loop first and asking after is the exact shape this gate exists to stop "
             "(measured live)." % (frm, to))
     return (
@@ -3144,6 +4241,17 @@ def goback_gate(root, old_state, new_state, graph):
         "'ask'. A correction is a defect a validator or review named (announce and go); a "
         "question is the user's (show it and wait). Pick the one that is true — a mislabelled "
         "question stays on disk, in a file the audit reads." % lane)
+
+
+def _evidence_path(root, ticket, name):
+    """Where a gate reads the evidence `name`: the agent's draft in
+    `.daw-work/` while it is there, else the copy DAW took into the ticket's
+    `evidence/` when the edge accepted it (#103, B1), which a clone has."""
+    draft = os.path.join(root, ".daw-work", name)
+    proof = daw_state.proof_ticket_for(root, ticket)
+    if proof and not os.path.exists(draft):
+        return os.path.join(daw_state.evidence_dir(root, proof), name)
+    return draft
 
 
 def context_check_missing(root, old_state, new_state):
@@ -3181,7 +4289,7 @@ def context_check_missing(root, old_state, new_state):
     names = ["context-check-%s.md" % ticket] if ticket else []
     names.append("context-check.md")
     for name in names:
-        path = os.path.join(root, ".daw-work", name)
+        path = _evidence_path(root, ticket, name)
         try:
             with open(path, encoding="utf-8") as fh:
                 if fh.read().strip():
@@ -3230,7 +4338,7 @@ def impact_receipt_missing(root, old_state, new_state):
         return None                     # no family — the single-repo flow owns this edge
     ticket = new_state.get("ticket") or entry.get("ticket")
     name = "impact-%s.md" % ticket if ticket else "impact.md"
-    path = os.path.join(root, ".daw-work", name)
+    path = _evidence_path(root, ticket, name)
     try:
         content = open(path, encoding="utf-8").read()
     except OSError:
@@ -3245,8 +4353,10 @@ def impact_receipt_missing(root, old_state, new_state):
     if not content.strip():
         return "no impact verdict is on disk: " + ask
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
-    receipt = os.path.join(root, ".daw-sessions", "impact-validated-%s" % digest)
-    if not os.path.exists(receipt):
+    receipt = "impact-validated-%s" % digest
+    if not any(os.path.exists(os.path.join(where, receipt)) for where in (
+            _receipts_dir(root, ticket),
+            daw_state.evidence_dir(root, daw_state.proof_ticket_for(root, ticket)))):
         return (
             "the impact verdict at .daw-work/%s has no receipt for its CURRENT "
             "content — it was never validated, or it was edited after. " % name) + ask
@@ -3317,13 +4427,27 @@ def _claim_event_ok(entry, key, blessed, state_path, new_state):
             + (f"unknown gate(s) {', '.join(unknown)}" if unknown else "no gate")
             + ". Known: " + ", ".join(sorted(GATE_EVIDENCE)))
     if not blessed and state_path:
-        reason = gate_evidence_missing(os.path.dirname(os.path.abspath(state_path)),
+        reason = gate_evidence_missing(daw_state.root_of(state_path),
                                        new_state, names)
         if reason:
             raise Block(
                 "the claim event for %s carries no evidence: %s A claim in the history "
                 "is an audit record, and an audit record nothing backs is exactly the "
                 "laundering it exists to prevent." % (", ".join(names), reason))
+
+
+def finished_block(old_block, new_block):
+    """The number of the block a move of the marker declares finished, or None
+    when the move finishes none. Its review is `review-block-<that>.md`, read
+    by `block_review_missing` and copied into the ticket's `evidence/` by
+    `transition.py` (#103) from this one answer, so the two name one file."""
+    if new_block == old_block:
+        return None                     # rewriting the same value decides nothing
+    if new_block is None:
+        if not old_block:
+            return None                 # clearing a marker that was never set
+        return old_block.split("/", 1)[1]         # "K/M" -> the last block, M
+    return new_block.split("/", 1)[0]             # "N/M" -> the block being declared done
 
 
 def block_review_missing(root, old_block, new_block):
@@ -3347,15 +4471,10 @@ def block_review_missing(root, old_block, new_block):
     phase — the misreading every live run makes — is refused with the
     semantics spelled out.
     """
-    if new_block == old_block:
-        return None                     # rewriting the same value decides nothing
-    if new_block is None:
-        if not old_block:
-            return None                 # clearing a marker that was never set
-        finished = old_block.split("/", 1)[1]     # "K/M" -> the last block, M
-    else:
-        finished = new_block.split("/", 1)[0]     # "N/M" -> the block being declared done
-    path = os.path.join(root, ".daw-work", "review-block-%s.md" % finished)
+    finished = finished_block(old_block, new_block)
+    if finished is None:
+        return None
+    path = _evidence_path(root, daw_state.proof_ticket(root), "review-block-%s.md" % finished)
     try:
         with open(path, encoding="utf-8") as fh:
             text = fh.read()
@@ -3387,7 +4506,9 @@ def block_review_missing(root, old_block, new_block):
 # be dragged to the Done column — which is the whole reason the parent exists.
 FAMILY_MARKER = re.compile(r"^\|\s*Status\s*\|\s*Multirepo", re.MULTILINE | re.IGNORECASE)
 
-_FAMILY_ROW = re.compile(r"^\|\s*(?P<repo>[\w.-]+/[\w.-]+)\s*\|(?P<rest>.*)$")
+# `owner/repo` (GitHub) or `org/project/repo` (Azure DevOps), as the ticket
+# record's parts read a slug (#107): the two paths agree on what a slug is.
+_FAMILY_ROW = re.compile(r"^\|\s*(?P<repo>[\w.-]+/[\w.-]+(?:/[\w.-]+)?)\s*\|(?P<rest>.*)$")
 
 
 def parse_family_rows(text):
@@ -3397,8 +4518,8 @@ def parse_family_rows(text):
     below reads verdicts through it; two parsers of one table is how a row
     validates under one reading and slips the gate under another.
 
-    A row is `| owner/repo | TICKET | scope | depends on | status |`. Rows
-    whose first cell is not an owner/repo slug are not family rows (headers,
+    A row is `| owner/repo | TICKET | scope | depends on | status |` (or
+    `org/project/repo`). Rows whose first cell is not a slug are not family rows (headers,
     separators, prose tables). Returns dicts with: repo, ticket, scope, deps
     (list), status (lowercased), drop_reason, unverified_reason, done, raw.
     """
@@ -3452,28 +4573,27 @@ def _family_child_merged(root, repo_slug, ticket):
     opened for, so the child PR is the one whose head carries the child
     ticket's id. The forge stays the sole authority; nothing local can vouch
     for another repository.
+
+    The forge is asked only for MERGED pull requests, by
+    `forge.merged_pr_for` (#107): narrowed by `--search head:<ticket>`, then
+    once more over the last 1000 merged PRs when the search yields none the
+    matcher accepts, so a search that only narrows can never refuse a genuine
+    merge. The matcher has the last word on both answers, so a search that
+    returns too much (T-11, `-row-`) cannot open the gate.
     """
+    if not ticket or "\x00" in ticket:
+        return False                     # no branch names a row with no ticket
+    # One question for the family (#107): `forge.merged_pr_for`, which
+    # `daw part`, `update-row` and the walk ask too.
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
-        out = subprocess.run(
-            ["gh", "pr", "list", "--repo", repo_slug, "--state", "all",
-             "--limit", "100", "--json", "headRefName,state,number"],
-            cwd=root, capture_output=True, text=True, timeout=20,
-            stdin=subprocess.DEVNULL)
+        import forge
+        answer = forge.merged_pr_for(repo_slug, ticket, cwd=root)
     except Exception:
         return None
-    if out.returncode != 0:
+    if answer is forge.NO_VERDICT:
         return None
-    try:
-        prs = json.loads(out.stdout or "[]")
-    except ValueError:
-        return None
-    if not isinstance(prs, list):
-        return None
-    mine = [p for p in prs if isinstance(p, dict)
-            and ticket.lower() in str(p.get("headRefName", "")).lower()]
-    if any(str(p.get("state", "")).upper() == "MERGED" for p in mine):
-        return True
-    return False
+    return answer is not None
 
 
 def family_index_write_denied(target, root, tool_name, tool_input):
@@ -3594,6 +4714,9 @@ def family_split_pause_missing(root, old_state, new_state):
     tier = entry.get("tier") or old_state.get("tier")
     if not ticket:
         return None                     # an unnamed pause is refused elsewhere, with its reason
+    if not os.path.isfile(os.path.join(root, "docs", "daw", "prd", "prd-%s.md" % ticket)) \
+            and _split_recorded(root, ticket):
+        return None                     # #107: the record's parts are the split's proof
     reason = _prd_receipt_missing(root, {"ticket": ticket, "tier": tier})
     if reason:
         return ("a multirepo split is pausing on an index the validator never vouched for: "
@@ -3601,6 +4724,20 @@ def family_split_pause_missing(root, old_state, new_state):
                 "an unvalidated table governing three repositories is the exact document "
                 "this layer exists to forbid.")
     return None
+
+
+def _split_recorded(root, ticket):
+    """Does `ticket`'s record, at the registry's local tracking ref, hold a
+    split (#107): parts that are slugs, in a table `parse` accepts? A ticket
+    born in the registry is split by `daw split`, and writes no index file;
+    an index file that exists keeps its receipt path. Offline, as every gate."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import daw_tickets
+        rec = daw_tickets.load(root, ticket)
+    except Exception:
+        return False                    # a record that cannot be read proves nothing
+    return daw_tickets.is_split(rec)
 
 
 def record_notice(state_path, note):
@@ -3642,7 +4779,7 @@ _NOT_PRODUCT = frozenset({".daw", ".daw-installed.json", ".git",
                           # DAW's own runtime. The journal is written BY the post hook,
                           # so leaving it out made the net report its own bookkeeping as
                           # unapproved source on every single transition.
-                          ".daw-state.json", ".daw-journal.jsonl", ".daw-sessions",
+                          daw_state.LEGACY_STATE, ".daw-journal.jsonl", ".daw-sessions",
                           ".daw-paused"})
 
 
@@ -3689,6 +4826,8 @@ def source_changed_in_no_source_phase(repo, phase):
         path = path.strip().strip('"')
         if not path or path.rstrip("/").split("/", 1)[0] in _NOT_PRODUCT:
             continue
+        if _in_ticket_folder(path):
+            continue                     # DAW's own folder, written by transition.py
         # git reports an untracked DIRECTORY as `docs/`, with the slash. Resolved
         # to a path it becomes `docs`, which does not start with `docs/` — so the
         # allowlist missed it and every artifact directory read as product source.
@@ -3713,23 +4852,13 @@ def source_changed_in_no_source_phase(repo, phase):
     )
 
 
-def decide_post(state_path, graph_path):
-    """PostToolUse: revalidate the current run of the state ON DISK.
-
-    Tool- and path-agnostic: it reads the file exactly as the write left it,
-    including a Bash/jq the PreToolUse matcher never sees.
-    """
-    if not os.path.exists(state_path):
-        # Not "nothing to check": the journal knows whether there was.
-        _check_state_not_erased(state_path)
-        return None
-    _, disk_state = _read_state_or_refuse(state_path)
-    # IDLE with no history: nothing to validate. Avoids noise — the post matcher
-    # fires on EVERY Bash, and most of them do not touch the state.
-    if disk_state.get("phase", IDLE) == IDLE and not (disk_state.get("history") or []):
-        return None
-
-    graph = _load_graph(graph_path)
+def replay_run(state_path, graph, disk_state):
+    """Replay the current run of `disk_state` through `validate()`, as post
+    mode does: from a blank IDLE to the state on disk, no cap, the edges the
+    journal already blessed skipped. Raises `Block`; returns
+    `(history, start, tier)`, or None for a ticket closed before edges
+    carried their tier, which nothing can replay. `daw verify` (#105) calls
+    it too, so the hook and the pull request check judge a run alike."""
     history = disk_state.get("history") or []
     start = _last_idle_reset_index(history)
     run = [e for e in history[start:] if isinstance(e, dict)]
@@ -3779,6 +4908,31 @@ def decide_post(state_path, graph_path):
     validate(prior, disk_state, graph, gates_scope=scope, max_appended=None,
              state_path=state_path,
              skip_edges=max(0, blessed - start))
+    return history, start, tier
+
+
+def decide_post(state_path, graph_path):
+    """PostToolUse: revalidate the current run of the state ON DISK.
+
+    Tool- and path-agnostic: it reads the file exactly as the write left it,
+    including a Bash/jq the PreToolUse matcher never sees.
+    """
+    if not os.path.exists(state_path):
+        # Not "nothing to check": the journal knows whether there was.
+        _check_state_not_erased(state_path)
+        return None
+    _, disk_state = _read_state_or_refuse(state_path)
+    _check_ticket_proof(state_path)
+    # IDLE with no history: nothing to validate. Avoids noise — the post matcher
+    # fires on EVERY Bash, and most of them do not touch the state.
+    if disk_state.get("phase", IDLE) == IDLE and not (disk_state.get("history") or []):
+        return None
+
+    graph = _load_graph(graph_path)
+    replayed = replay_run(state_path, graph, disk_state)
+    if replayed is None:
+        return None
+    history, start, tier = replayed
 
     # The same question the pre path asks, for the writes it never sees: a
     # `jq`/`sed`/heredoc that sets a gate reaches the disk without passing a
@@ -3844,7 +4998,7 @@ def decide_post(state_path, graph_path):
     if snapshot is not None:
         owed.extend(_gates_newly_claimed({"gates": snapshot}, disk_state))
     if owed:
-        reason = gate_evidence_missing(os.path.dirname(os.path.abspath(state_path)),
+        reason = gate_evidence_missing(daw_state.root_of(state_path),
                                        disk_state, sorted(set(owed)))
         if reason:
             raise Block(reason)
@@ -3869,7 +5023,7 @@ def _ensure_runtime_ignored(state_path):
         spec = importlib.util.spec_from_file_location("daw_session_boot", boot_path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        mod.ensure_gitignore(os.path.dirname(os.path.abspath(state_path)))
+        mod.ensure_gitignore(daw_state.root_of(state_path))
     except Exception:
         pass                     # a missing convenience net must not block the verdict
 
@@ -3981,7 +5135,7 @@ def _run_post(args):
         if renamed:
             old_name, new_name = renamed
             print(
-                f"DAW: this .daw-state.json was written by an older DAW — it names the `{old_name}` "
+                f"DAW: this state file was written by an older DAW — it names the `{old_name}` "
                 f"phase, which is now `{new_name}`. Nothing is wrong with your work and nothing was "
                 "forged: the phase was renamed because it never released anything (it commits, "
                 "opens the pull request and closes the ticket out).\n"
@@ -3991,7 +5145,7 @@ def _run_post(args):
             )
             sys.exit(2)
         print(
-            "DAW FSM found an ILLEGAL .daw-state.json on disk: "
+            f"DAW FSM found an ILLEGAL state file ({daw_state.display(args.state)}) on disk: "
             f"{exc}. You probably wrote it with Bash/jq/sed (which bypass the "
             "PreToolUse hook). Fix the state and redo the transition with the Write "
             "tool (whole file: header + history), NEVER with Bash.",
@@ -4006,12 +5160,15 @@ def _run_post(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--state", required=True)
+    ap.add_argument("--state", default=None,
+                    help="the state file; omitted, the resolver finds it from --repo (#102)")
     ap.add_argument("--graph", required=True)
     ap.add_argument("--mode", choices=("pre", "post"), default="pre")
     ap.add_argument("--repo", default=None,
                     help="repo root; relative paths in the event resolve against it")
     args = ap.parse_args()
+    if args.state is None:
+        args.state = daw_state.state_path(args.repo or daw_state.find_root() or ".")
 
     # Fail CLOSED on anything unexpected. An uncaught exception exits 1, and 1 is
     # not a refusal — every harness reads it as "the hook errored" and lets the

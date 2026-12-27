@@ -21,7 +21,7 @@ __pycache__/
 *.db-journal
 
 # BEGIN DAW — pipeline runtime, NOT committed (managed by DAW)
-#   .daw-state.json  = which phase you are in; yours, not the repo's
+#   .daw-state.json  = the phase of a ticket opened before #102 (legacy)
 #   .daw-paused/     = paused tickets
 #   .daw-sessions/   = live session markers
 #   .daw-work/       = scratch the pipeline writes and re-reads (the commit message)

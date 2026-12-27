@@ -1,0 +1,72 @@
+{
+  "$schema": "../adapter.schema.md",
+  "id": "gemini",
+  "label": "Google Gemini CLI",
+  "plugin_install": false,
+  "docs": "https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/reference.md",
+  "skills": {
+    "dir": ".gemini/skills",
+    "note": "Gemini's own location. It also reads .agents/skills, but a tool gets its own directory: DAW never makes one tool depend on another's."
+  },
+  "agents": {
+    "dir": ".gemini/agents",
+    "filename": "{name}.md",
+    "frontmatter": {
+      "name": "{name}",
+      "description": "{description}",
+      "model": "{model}"
+    },
+    "when_readonly": {
+      "tools": "[read_file, read_many_files, glob, search_file_content]"
+    }
+  },
+  "wiring": [
+    {
+      "from": "hooks",
+      "to": ".gemini/hooks/daw",
+      "chmod": "+x"
+    }
+  ],
+  "settings_merge": {
+    "from": "settings.json",
+    "to": ".gemini/settings.json",
+    "merge_key": "hooks"
+  },
+  "context_file": "GEMINI.md",
+  "trust_note": "Gemini fingerprints project hooks: if a hook's name or command changes (a git pull, for instance), it is treated as new and untrusted until you approve it again.",
+  "snippet": "GEMINI.snippet.md",
+  "choice_prompt": {
+    "tool": "ask_user",
+    "note": "the Ask User tool, `choice` type, with multiSelect"
+  },
+  "measures": {
+    "human_wait": false,
+    "subagents": false,
+    "model": false
+  },
+  "_measures_note": "What `daw report` can measure on this tool (docs/MEASURING.md). No user-prompt, end-of-turn or subagent event is wired for this tool yet (its hook documentation was not confirmed for them), so these are reported as not measured, never as zero.",
+  "headless": {
+    "argv": [
+      "gemini"
+    ],
+    "prompt": "arg",
+    "prompt_args": [
+      "-p",
+      "{prompt}"
+    ],
+    "permission_args": [
+      "--allowed-tools",
+      "read_file,read_many_files,glob,search_file_content,write_file,replace,run_shell_command"
+    ],
+    "full_access_args": [
+      "--yolo"
+    ],
+    "model_arg": [
+      "-m",
+      "{model}"
+    ],
+    "hooks_headless": false,
+    "hooks_needs": "a login (GEMINI_API_KEY or `gemini` sign-in), and a person approving DAW's project hooks with /hooks in an interactive Gemini session on this checkout (trust_note); until then a headless run has no gates",
+    "source": "https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/headless.md"
+  }
+}

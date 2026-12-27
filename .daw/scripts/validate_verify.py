@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """daw-verify-module, the mechanical half — run by the skill, never re-derived.
 
-**Read this before assuming what the receipt means.** DAW does not run your test
-suite: it does not know whether this is pytest or jest or a monorepo with five
-runners, and a gate that cannot be satisfied honestly gets satisfied dishonestly
-(docs/RATIONALE.md decisions 2 and 16). So this script does NOT verify that the
-tests pass. It verifies that **the verdict was written and is complete** — that
+**Read this before assuming what the receipt means.** This script runs nothing.
+The one rule about runs, F-VER-07, reads the receipts `daw test green <block>`
+left when it ran the project's declared command (`tests.local`, #114): every
+block has one, and no production file changed after it. F-VER-08 (#155) reads
+the coverage receipt the same run wrote from the project's own coverage report
+(`tests.coverage`), and F-VER-03 then judges those numbers, not the report's.
+Without `tests.local`,
+or with a run that could not start, the tests are "not proven" (a refusal under
+`tests.local.required: true`). Everything else verifies that **the verdict was
+written and is complete** — that
 every AC in the PRD is accounted for, every block of the spec (on FIX, every
 step and test of the fix-plan) is accounted for,
 the three coverage numbers are stated and meet the minimum the rules set, and
 lint and the sad paths have an answer instead of a silence.
 
-That is a smaller claim than "verified", and it is the whole claim. The numbers
-in the report are still the model's report of what it ran. What changes is that
+That is a smaller claim than "verified", and it is the whole claim. The other
+numbers in the report are still the model's report of what it ran. What changes is that
 a VERIFY phase can no longer close with a verdict that never mentions half the
 acceptance criteria — which is what the `verify` boolean allowed, and what a
 reader six months later would have had no way to notice.
@@ -31,6 +36,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import daw_receipt  # noqa: E402 — same directory, resolved above
+import daw_change  # noqa: E402 — the one reader of a ticket's FR/NFR/AC
 
 def _promised_tests(spec_text):
     """The test NAMES a spec promises — read only where it promises them.
@@ -239,17 +245,6 @@ def _repo_relative(path):
         return ab
 
 
-def _ids(text, prefix):
-    """IDs of the given prefix that OPEN a bullet — the same rule the PRD and
-    spec validators use, so all three count the same requirements."""
-    out = []
-    for ln in text.splitlines():
-        m = re.match(r"\s*[-*]\s+\**(" + prefix + r"-\d+)\**\s*[:.(]", ln)
-        if m and m.group(1) not in out:
-            out.append(m.group(1))
-    return out
-
-
 def _coverage(text):
     """The three numbers, however the report phrases them."""
     out = {}
@@ -280,9 +275,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("report")
     ap.add_argument("--tier", default="FEATURE", choices=daw_receipt.TIERS)
+    ap.add_argument("--check", action="store_true",
+                    help="run the same rules and print the same table and the receipt it would "
+                         "write, writing nothing (no receipt, no journal line, no report): "
+                         "what `daw verify` runs")
     ap.add_argument("--prd", default=None)
     ap.add_argument("--spec", default=None)
     args = ap.parse_args()
+    daw_receipt.CHECK = args.check
 
     if args.tier == "QUICK-FIX":
         print("validate_verify: tier QUICK-FIX has no VERIFY phase (catalog §Tier Modifier). "
@@ -338,15 +338,24 @@ def main():
                       % (flag, stem, want), file=sys.stderr)
                 sys.exit(3)
 
-    # F-VER-01: every AC of the PRD accounted for, and none reported failing.
-    prd_text = ""
-    if prd_path:
-        try:
-            prd_text = open(prd_path, encoding="utf-8").read()
-        except (OSError, UnicodeDecodeError):
-            prd_text = ""
-    acs = _ids(prd_text, "AC") if prd_text else []
-    if args.tier == "FIX" and not prd_path:
+    # F-VER-01: every AC of the ticket's what accounted for, and none reported
+    # failing — read through `daw_change.what_of`: the PRD when one is on disk
+    # (the define gate's rule, `define_change`), else the change DEFINE wrote. `--prd` still wins when given.
+    ticket = _ticket.group(1) if _ticket else None
+    change, what, source, what_error = None, None, None, None
+    try:
+        if ticket and not args.prd:
+            change = daw_change.define_change(daw_receipt.repo_root(args.report), ticket)
+        if change:
+            what, source = daw_change.what_of(daw_receipt.repo_root(args.report), ticket)
+        elif prd_path:
+            what, source = daw_change.what_of(daw_receipt.repo_root(args.report), ticket,
+                                              prd_path)
+    except daw_change.ChangeError as why:
+        what_error = str(why)
+    where = "the change" if change and not what_error else "the PRD"
+    acs = [i["id"] for i in what["AC"]] if what else []
+    if args.tier == "FIX" and not prd_path and not change and not what_error:
         # FIX's DEFINE writes an RCA, often no PRD, and the skill takes a PRD
         # only for FEATURE. With none passed and none found, the fix-plan IS
         # the contract, and F-VER-02/06 below hold the report to all of it. A
@@ -356,7 +365,9 @@ def main():
         # fix-plan is not spared its criteria.
         ok("F-VER-01", "tier FIX: no PRD for this ticket — the fix-plan's steps and tests "
                        "are the contract")
-    elif not prd_text:
+    elif what_error:
+        fail("F-VER-01", "AC coverage was NOT checked: " + what_error)
+    elif not what:
         fail("F-VER-01", "the PRD could not be read, so AC coverage was NOT checked. "
                          "Pass --prd <path> and run again")
     elif not acs:
@@ -367,9 +378,10 @@ def main():
         # this project refuses everywhere else. A PRD with no acceptance criteria
         # is not one this can check: either the wrong file was passed, or the PRD
         # has nothing to verify against yet.
-        fail("F-VER-01", "the PRD names no acceptance criteria (%s), so there was nothing to "
+        fail("F-VER-01", "%s names no acceptance criteria (%s), so there was nothing to "
                          "check the report against. Point --prd at this ticket's PRD, or write "
-                         "the criteria before verifying against them" % _repo_relative(prd_path))
+                         "the criteria before verifying against them"
+             % (where, source if change else _repo_relative(source)))
     else:
         unmentioned = [a for a in acs if not re.search(r"\b%s\b" % a, text)]
         if unmentioned:
@@ -381,7 +393,7 @@ def main():
             if failing:
                 fail("F-VER-01", f"AC reported as failing: {', '.join(sorted(set(failing)))}")
             else:
-                ok("F-VER-01", f"all {len(acs)} AC from the PRD carry a passing verdict")
+                ok("F-VER-01", f"all {len(acs)} AC from {where} carry a passing verdict")
 
     # F-VER-02 / F-VER-06: every block, and every test the spec promised.
     spec_text = ""
@@ -427,21 +439,42 @@ def main():
 
     # F-VER-03: the three numbers, and the floor they have to clear — the
     # PROJECT's floor, read from AGENTS.md §Testing, 80 when it states none.
+    # Since #155 the numbers are the ones DAW measured, when `tests.coverage`
+    # is set and its receipt holds: the model's are then ignored, and a figure
+    # the format does not carry is not asked for.
     minimum = _project_floor(args.report)
-    cov = _coverage(text)
-    absent = [k for k in ("line", "branch", "function") if k not in cov]
+    measured = None
+    try:
+        import daw_coverage  # same directory
+        _croot = daw_receipt.repo_root(args.report)
+        measured = daw_coverage.measured(_croot, ticket or daw_coverage.daw_tests.current_ticket(
+            _croot))
+    except Exception:                                         # noqa: BLE001
+        measured = None
+    if measured:
+        cov = {k: measured[k] for k in ("line", "branch", "function") if measured[k] is not None}
+        unmeasured = [k for k in ("line", "branch", "function") if measured[k] is None]
+        whose = "measured from the coverage report"
+        note = ("; %s not measured (the report does not carry it)" % ", ".join(unmeasured)
+                if unmeasured else "")
+    else:
+        cov = _coverage(text)
+        unmeasured = []
+        whose = "stated"
+        note = " (the report's numbers: reported by the model, not measured)"
+    absent = [k for k in ("line", "branch", "function") if k not in cov and k not in unmeasured]
     if absent:
         fail("F-VER-03", f"coverage not stated for: {', '.join(absent)} "
-                         f"(the report has to carry all three)")
+                         f"(the report has to carry all three){note}")
     else:
         below = [f"{k} {v:.0f}%" for k, v in cov.items() if v < minimum]
         if below:
             src = "AGENTS.md §Testing" if minimum != 80.0 else "the method default"
             fail("F-VER-03", f"coverage below the {minimum:.0f}% minimum ({src}): "
-                             + ", ".join(below))
+                             + ", ".join(below) + note)
         else:
-            ok("F-VER-03", "line, branch and function coverage all stated and ≥ %.0f%%"
-                           % minimum)
+            ok("F-VER-03", "%s coverage all %s and ≥ %.0f%%%s"
+               % (", ".join(cov) or "no", whose, minimum, note))
         business = [f"{k} {v:.0f}%" for k, v in cov.items() if minimum <= v < 90]
         if business:
             warn("W-VER-02", f"between {minimum:.0f}% and 90% — business logic should be "
@@ -465,8 +498,30 @@ def main():
         fail("F-VER-05", "no lint or type-check result in the report — if the project has none "
                          "configured, the report has to say so")
 
-    rows.append("  👁  DAW does not run your suite: the numbers above are the report's, not this")
-    rows.append("      script's. What is checked is that the verdict is COMPLETE — see the header.")
+    # F-VER-07 (#114): the runs DAW made itself, `daw test green <block>`, one
+    # per block, and still true of the production files' current bytes.
+    try:
+        import daw_tests  # same directory
+        _root = daw_receipt.repo_root(args.report)
+        _tk = ticket or daw_tests.current_ticket(_root)
+        for level, msg in daw_tests.verify_findings(_root, _tk, spec_text):
+            {"fail": fail, "warn": warn, "ok": ok}[level]("F-VER-07", msg)
+    except Exception as exc:                                  # noqa: BLE001
+        fail("F-VER-07", "the test runs could not be judged (%s)" % type(exc).__name__)
+
+    # F-VER-08 (#155): the coverage DAW measured from the report the command
+    # wrote at `daw test green`, against the floor and the merge base.
+    try:
+        import daw_coverage  # same directory
+        _root = daw_receipt.repo_root(args.report)
+        _tk = ticket or daw_coverage.daw_tests.current_ticket(_root)
+        for level, msg in daw_coverage.verify_findings(_root, _tk):
+            {"fail": fail, "warn": warn, "ok": ok}[level]("F-VER-08", msg)
+    except Exception as exc:                                  # noqa: BLE001
+        fail("F-VER-08", "the coverage could not be judged (%s)" % type(exc).__name__)
+
+    rows.append("  👁  F-VER-07 and F-VER-08 rest on runs DAW made (`daw test green`); the other")
+    rows.append("      numbers are the report's. What else is checked is that the verdict is COMPLETE.")
 
     result = "PASSED" if fails == 0 else f"FAILED ({fails} FAIL{'S' if fails > 1 else ''})"
     out = [f"/daw-verify-module {args.report} — {result}", "─" * 64]
@@ -477,18 +532,19 @@ def main():
     for line in out + tail:
         print(line)
 
-    try:
-        report_path = re.sub(r"\.md$", "", os.path.abspath(args.report)) + ".validation.md"
-        with open(report_path, "w", encoding="utf-8") as fh:
-            fh.write("```\n" + "\n".join(out + tail) + "\n```\n")
-        print(f"Report: {_repo_relative(report_path)}")
-    except OSError:
-        pass
+    if not args.check:
+        try:
+            report_path = re.sub(r"\.md$", "", os.path.abspath(args.report)) + ".validation.md"
+            with open(report_path, "w", encoding="utf-8") as fh:
+                fh.write("```\n" + "\n".join(out + tail) + "\n```\n")
+            print(f"Report: {_repo_relative(report_path)}")
+        except OSError:
+            pass
 
     if fails == 0:
         # One writer for all six receipts, so the rule cannot drift six ways —
         # and so that writing one is RECORDED in the journal the gate reads.
-        print("Receipt: .daw-sessions/" + daw_receipt.write(args.report, "verify", text, args.tier))
+        print(daw_receipt.receipt_line(args.report, "verify", text, args.tier))
 
     # The table above is for the USER, and it does not reach them by itself.
     #

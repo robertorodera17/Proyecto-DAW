@@ -1,6 +1,6 @@
 ---
 applyTo: '**'
-version: 2.19.0
+version: 2.21.0
 ---
 
 # CLASSIFY Phase (Recognition and Classification)
@@ -19,12 +19,14 @@ user's request:
 .daw/scripts/transition.py --to CLASSIFY --action "clasificar: <the request, in a few words>"
 ```
 
-**The helper PRINTS the next state; it does not write it.** Copy its stdout into a `Write` of
-`.daw-state.json` — that `Write` is the transition, and it is what PreToolUse judges. Running the
-command and moving on leaves the phase where it was: measured live, a model read back a state
+**Add `--write`: the helper is the only writer of the state.** Without it, it only PRINTS the next
+state. Until the ticket has an ID and a branch, CLASSIFY keeps its state in
+`.daw-sessions/classify.json`, local and ignored; the edge that leaves CLASSIFY creates the ticket's
+branch `<prefix>/<ID>-<short-name>` from `origin/<default>`, writes `daw/tickets/<ID>/state.json`
+there and commits it (see `.daw/rules/state.instructions.md`). Running the command without
+`--write` and moving on leaves the phase where it was: measured live, a model read back a state
 saying `"phase": "CLASSIFY"`, announced the pipeline had advanced, and on disk the phase was still
-IDLE with an empty history. The helper now says so on stderr; this line is here because the phase
-rule is what gets loaded, and a warning only reaches whoever runs the command.
+IDLE. The helper says so on stderr; this line is here because the phase rule is what gets loaded.
 
 **A second ticket while one is in flight opens its own worktree, not a negotiation.** When the
 state already carries a mid-phase ticket and the new request is not about it, the choice is never
@@ -224,7 +226,7 @@ Analyze the user's request:
 ### QUERY (Stateless)
 The user asks something informational, without requesting code changes.
 - Examples: "how does X work?", "where is the file that does Y?", "explain this function to me"
-- **Action:** answer directly. Do not touch `.daw-state.json`. Do not change phase. Done.
+- **Action:** answer directly. Do not touch `daw/tickets/<ID>/state.json`. Do not change phase. Done.
 
 > **Anything that is not about the repo's code is not classified at all.** Drafting an email,
 > putting a deck together, summarizing a sprint: do it and move on, with no tier, no state and no
@@ -331,7 +333,7 @@ If the classification is **QUERY**:
 - Answer per the rule defined above.
 - **Do NOT continue to Steps 3 through 6.** Those steps only apply to the stateful tiers
   (QUICK-FIX, FIX, FEATURE, DISCOVERY, FREE).
-- Do not touch `.daw-state.json`. Do not change phase. Done.
+- Do not touch `daw/tickets/<ID>/state.json`. Do not change phase. Done.
 
 ---
 
@@ -381,15 +383,26 @@ run: "is there a ticket?", then "do you want me to propose one?", then "shall we
 were three separate interruptions before the box asked a fourth, and every answer after the first
 was derivable from it.
 
-1. Generate the next sequential internal ID (`FIX-NNN`, `FEAT-NNN` or `DISC-NNN`) and a title
-   yourself, and put them in the Step 4 box as the proposal.
-2. The box carries the alternative in the same stop: **if the user answers with a tracker ID**
-   (e.g. `PROJ-123`), then `ticket` = that ID, `title` = the tracker ticket's title, `tracker` =
-   the same value, and every artifact, path and status line uses it.
-3. If they confirm the proposal as it stands → `tracker` = `null` and the internal ID is the
-   ticket. A ticket text they can file in their own tracker is
+**You never make up a ticket ID.** A ticket is born in the registry (#106): its ID and its
+**ticket record**, `daw/tickets/<ID>.md` on the branch `daw/tickets`, come from `daw new`, which
+takes the next number (or the issue it opens, under `tickets.id-source: issue`) and pushes the
+record. Leaving CLASSIFY with an ID that has no record is refused, by the helper and by the hook
+(`docs/TICKET-RECORDS.md`).
+
+1. Propose the tier and a title yourself, in the Step 4 box. The ID is not proposed: it is the
+   one `daw new` prints once the user confirms, **or** the ID of an existing record the user
+   names (a ticket opened earlier with `daw new`, by them or a teammate).
+2. On confirmation, unless the user named an existing record, run
+   `python3 .daw/scripts/daw.py new --tier <TIER> --title "<title>"` and take the ID from the
+   first line it prints. If it fails (origin or the forge cannot be reached), say why and stop:
+   an ID is never allocated by hand. If it says an issue was opened and its record could not be
+   pushed, run the `daw new … --issue <n>` it names, which writes that record without opening
+   another issue.
+3. A tracker's own ID (e.g. `PROJ-123`) is not a ticket: it goes in `tracker` (`--tracker`) and
+   the ticket is still a record's ID. A ticket text they can file in their own tracker is
    `.daw/rules/tracker.instructions.md`'s format — hand it over at CLOSEOUT's tracker update or
-   whenever they ask; it is never a second question here.
+   whenever they ask; it is never a second question here. FREE takes no record: it is the one
+   tier `daw new` refuses.
 
 ---
 
@@ -403,17 +416,17 @@ was derivable from it.
 │  Classification: [TIER]                                  │
 │  Reason: [one line explaining why]                       │
 │  Mode: [full pipeline / short lane / free ideation]      │
-│  Ticket: [PROJ-XXX with a tracker / FIX-NNN without]     │
-│  Source: [tracker / internal]                            │
+│  Ticket: [new: `daw new` gives the ID / an existing ID]  │
+│  Tracker: [PROJ-XXX, or none]                            │
 │  Title: [tracker ticket title, or generated]             │
 │  Stack: [reference to AGENTS.md ("Stack" section)]       │
 │  Depends on: [sub-tickets only — each dependency and its │
 │    verified state, e.g. "FEAT-001a — merged"; omit the   │
 │    line when there are none]                             │
 │                                                          │
-│  Do you confirm this classification? If this work has a  │
-│  ticket in your tracker, answer with its ID and I will   │
-│  use that instead of [internal ID].                      │
+│  Do you confirm this classification? On yes I run        │
+│  `daw new`; if this work already has a ticket record,    │
+│  answer with its ID and I will use that one.             │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -490,7 +503,9 @@ anyone to watch it.
 
 ## Step 6: Transition
 
-1. Update `.daw-state.json`:
+1. Take the edge with the helper (`transition.py`, with `--write`), passing `--tier`, `--ticket`, `--title`
+   and `--branch-name <short-name>` (2–4 kebab-case words, see `.daw/rules/branches.instructions.md`).
+   It creates and checks out the branch, then writes `daw/tickets/<ID>/state.json` with:
    - `tier` → the confirmed tier (`"QUICK-FIX"`, `"FIX"`, `"FEATURE"`, `"DISCOVERY"` or
      `"FREE"`)
    - `autonomy` → `"assisted"` unless the user asked for the other one (see below)
@@ -498,10 +513,11 @@ anyone to watch it.
      - For `QUICK-FIX`, `FIX`, `FEATURE` → `"DEFINE"`
      - For `DISCOVERY` → `"DISCOVERY"`
      - For `FREE` → `"FREE"`
-   - `ticket` → the tracker ID if there is one (e.g. `"PROJ-123"`), or a sequential internal ID
-     (e.g. `"FIX-001"`, `"DISC-001"`)
+   - `ticket` → the ID `daw new` printed, or the existing record's ID the user named (e.g.
+     `"FIX-001"`, `"DISC-001"`, `"FEAT-123"`): one with a record on `daw/tickets`, which the
+     helper fetches and checks
    - `title` → the tracker ticket's title if there is one, or the generated title
-   - `tracker` → the tracker ID, or `null` when the ID is internal
+   - `tracker` → the tracker ID, or `null` when there is none
    - Append a `history` entry for the transition CLASSIFY → DEFINE (or → DISCOVERY, or → FREE), **stamped
      with `ticket` and `tier`** (see `.daw/rules/state.instructions.md`). This is the first entry
      that can carry a ticket — the one before it left IDLE, where there was none yet.

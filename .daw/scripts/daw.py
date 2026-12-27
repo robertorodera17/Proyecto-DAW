@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""`daw`: one command, one subcommand per job.
+
+    python3 .daw/scripts/daw.py report <TICKET> [--json] [--repo DIR]
+    python3 .daw/scripts/daw.py config show [--json] [--repo .] [--workspace DIR]
+    python3 .daw/scripts/daw.py test red|green <BLOCK> [--repo .]
+    python3 .daw/scripts/daw.py take <TICKET> --session <ID> [--orphan] [--repo .]
+    python3 .daw/scripts/daw.py release <TICKET> --session <ID> [--repo .]
+    python3 .daw/scripts/daw.py verify [--branch NAME] [--repo DIR] [--json]
+    python3 .daw/scripts/daw.py new --tier <TIER> --title "<title>" [--issue N] [--repo .]
+    python3 .daw/scripts/daw.py split <ID> --part <slug>[:<dep>,…] [--part …] [--root .]
+    python3 .daw/scripts/daw.py part <ID> <repo> --status <status> [--root .]
+    python3 .daw/scripts/daw.py park <TICKET> (--question "<text>" | --go-back) [--repo .]
+    python3 .daw/scripts/daw.py unpark <TICKET> (--answer "<text>" | --approve) [--repo .]
+
+`test red <BLOCK>` runs the block's Required tests with the command
+`tests.local` names and requires each to exist and fail; `test green <BLOCK>`
+runs them and then the whole suite, and requires both to pass. Each writes its
+receipt in the ticket's `receipts/` (`daw_tests`, #114). Exit: 0 = the receipt
+is written · 2 = refused · 3 = skipped, the command could not start.
+
+`take` makes a ticket this session's on origin, and `release` clears its owner
+(#104); the rules, the heartbeat and the lease are `daw_lease.py`'s. Exit: 0 =
+done · 2 = refused, with the reason and the remedies on stderr.
+
+`new` allocates a ticket's ID and pushes its record, `daw/tickets/<ID>.md`, to
+the registry branch `daw/tickets` (#106, docs/TICKET-RECORDS.md): the next
+number under `tickets.id-source: counter`, the issue it opens on the forge
+under `issue`, or the issue `--issue` names. It prints the ID on its first
+line. Exit: 0 = recorded · 2 = nothing was allocated (the reason on stderr).
+The work is `daw_tickets`'s, the one writer of a record.
+
+`split` writes a multirepo split's parts into the ticket's record (#107): one
+row per `--part`, in their order, the first `active` and the others `pending`,
+with the dependencies after `:`. No index file is written. It is refused when
+the record is already split. Exit: 0 = written · 2 = refused (the reason on
+stderr).
+
+`part` sets one part's status in the record: `pending`, `active`, `dropped:
+<why>`, or `done`, written only when the forge names a merged pull request of
+that repository whose branch names the ticket. Exit: 0 = written · 2 =
+refused (the reason on stderr).
+
+`park` records why a ticket waits on a person (#109): a DEFINE question, or the
+go-back proposal in `.daw-work/goback-proposal.txt`. It writes `parked` in the
+ticket's state and a journal record, commits only the ticket's folder and
+pushes it. While it is parked, every forward transition is refused naming the
+reason. `unpark` journals the answer (or the approval of the go-back), clears
+`parked`, commits and pushes; the next session reads the answer from the
+journal. `unpark` is a person's command: the hook refuses it in the agent's
+shell. The rules are `daw_park.py`'s. Exit: 0 = done · 2 = refused, with the
+reason on stderr.
+
+`config show` prints the effective settings, one `key: value  (level)` line
+each, where the level is `organization`, `repository`, `user` or `default` (the
+schema's). `--json` prints `{"key": {"value": …, "level": …}}`. `--workspace`
+names the workspace whose `.daw/config.yml` is the organization level; without
+it the repository's own file is. The reading is `daw_config`'s, the one reader.
+Exit: 0 = printed · 2 = the config cannot be read (the reason on stderr).
+
+`verify` is the pull request check of a repository that uses DAW: it
+recomputes the ticket's proof committed in `daw/tickets/<ID>/` and prints each
+validator's table, one line per check (rules V0 to V6) and `PASSED` or
+`FAILED (n)`. It only reads. Exit: 0 = passed · 1 = failed · 2 = no verdict.
+`daw_verify.py` holds it, and docs/CI.md says how to make it required.
+
+`report` is the first: where a ticket's time went, read from what the hooks
+recorded (docs/MEASURING.md). The later roadmap commands (`list`, `run`,
+`worker`) are subparsers of this same entry point, on the shape
+`ticket_worktree.py` uses.
+
+**The report only reads.** It opens the ticket's state and `.daw-journal.jsonl`,
+never writes either, and the ticket id is matched as a string against records,
+never used as a path.
+
+What it can say is what was recorded, and it says the difference:
+- a figure the tool's hooks cannot measure (its session record says so, or
+  there is no session record at all) is "not measured", never 0;
+- a record with no `at` (written before records carried one) is counted as
+  untimed and left out of every total, and the totals say how many.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import sys
+from collections import OrderedDict
+from datetime import datetime, timezone
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_GRAPH = os.path.join(os.path.dirname(_HERE), "rules", "transition-graph.json")
+
+JOURNAL = ".daw-journal.jsonl"
+NOT_MEASURED = "not measured"
+MEASURES = ("human_wait", "subagents", "model")
+WHY = {
+    "human_wait": "human wait: the tool's hooks expose no event at the end of the agent's "
+                  "turn or at the person's next prompt",
+    "subagents": "subagents: the tool's hooks do not see the subagent call",
+    "model": "model: the tool's hook input does not name the model",
+}
+
+
+# ── Reading ──────────────────────────────────────────────────────────────────
+
+def _secs(stamp):
+    """Seconds since the epoch for an ISO-8601 UTC stamp, or None."""
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return int(datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+                   .replace(tzinfo=timezone.utc).timestamp())
+    except ValueError:
+        return None
+
+
+def _is_transition(rec):
+    return isinstance(rec, dict) and "from" in rec and "to" in rec
+
+
+def _read_journal(repo, ticket=None):
+    """The root journal's records, then the ticket's own `journal.jsonl` (#103),
+    where its transitions, receipts and turns are written on its branch. A
+    transition the two share (the root keeps a mirror line) is counted once
+    by `build`."""
+    out = _read_journal_file(os.path.join(repo, JOURNAL))
+    if ticket and _daw_state().ticket_id_ok(ticket):
+        out += _read_journal_file(_daw_state().ticket_journal_path(repo, ticket))
+    return out
+
+
+def _read_journal_file(path):
+    out = []
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return out
+    for line in raw.splitlines():
+        try:
+            rec = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if isinstance(rec, dict):
+            out.append(rec)
+    return out
+
+
+def _daw_state():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import daw_state
+    return daw_state
+
+
+def _state_file(repo, ticket=None):
+    """The ticket's own file when this checkout has it, else what the resolver
+    finds (the open ticket's, or a legacy file's)."""
+    ds = _daw_state()
+    cands = []
+    if ticket and ds.ticket_id_ok(ticket):
+        cands.append(ds.ticket_path(repo, ticket))
+    cands += [ds.state_path(repo), ds.legacy_path(repo)]
+    return next((c for c in cands if os.path.isfile(c)), cands[0])
+
+
+def _read_history(repo, ticket=None):
+    try:
+        with open(_state_file(repo, ticket), encoding="utf-8") as fh:
+            state = json.load(fh) or {}
+        hist = state.get("history") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [e for e in hist if isinstance(e, dict)]
+
+
+def _backward_edges(tier):
+    """The edges that carry `clears` for `tier`: the corrective loops."""
+    try:
+        with open(_GRAPH, encoding="utf-8") as fh:
+            graph = json.load(fh)
+        spec = importlib.util.spec_from_file_location(
+            "daw_vt_report", os.path.join(_HERE, "validate-transition.py"))
+        vt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vt)
+        edges = vt._effective_edges(graph, tier)
+    except Exception:                                         # noqa: BLE001
+        return set()
+    return {k for k, v in edges.items() if isinstance(v, dict) and v.get("clears")}
+
+
+# ── The model ────────────────────────────────────────────────────────────────
+
+class NoTicket(Exception):
+    pass
+
+
+def _overlap(a0, a1, b0, b1):
+    return max(0, min(a1, b1) - max(a0, b0))
+
+
+def build(repo, ticket):
+    """Everything the report says about `ticket`, as one dict (the --json form)."""
+    journal = _read_journal(repo, ticket)
+    seen, transitions = set(), []
+    for rec in _read_history(repo, ticket) + [r for r in journal if _is_transition(r)]:
+        if rec.get("ticket") != ticket or _secs(rec.get("timestamp")) is None:
+            continue
+        key = (rec.get("timestamp"), rec.get("from"), rec.get("to"), rec.get("action"))
+        if key in seen:
+            continue
+        seen.add(key)
+        transitions.append(rec)
+    if not transitions:
+        raise NoTicket(ticket)
+    transitions.sort(key=lambda r: _secs(r["timestamp"]))
+    tier = next((t.get("tier") for t in reversed(transitions) if t.get("tier")), None)
+    start = _secs(transitions[0]["timestamp"])
+    last = _secs(transitions[-1]["timestamp"])
+    closed = transitions[-1].get("to") == "IDLE"
+
+    # The records of this ticket: tagged with it, or untagged inside its window.
+    # Positions in the journal (append-only, so chronological) place the untimed
+    # ones; the moment places the timed ones.
+    pos = [i for i, r in enumerate(journal) if _is_transition(r) and r.get("ticket") == ticket]
+    first_pos, last_pos = (pos[0], pos[-1]) if pos else (None, None)
+    if pos and not closed:
+        last_pos = len(journal) - 1
+    end = last
+    if not closed:
+        later = [_secs(r.get("at")) for r in journal
+                 if not _is_transition(r) and _secs(r.get("at")) is not None
+                 and r.get("ticket", ticket) == ticket and r.get("record") != "session"]
+        end = max([last] + [s for s in later if s >= start])
+    timed, untimed = [], 0
+    for i, rec in enumerate(journal):
+        if _is_transition(rec) or rec.get("record") == "session":
+            continue
+        tagged = "ticket" in rec
+        if tagged and rec.get("ticket") != ticket:
+            continue
+        at = _secs(rec.get("at"))
+        if at is None:
+            inside = tagged or (first_pos is not None and first_pos <= i <= last_pos)
+            if inside:
+                untimed += 1
+            continue
+        if tagged or start <= at <= end or rec.get("record") == "turn":
+            timed.append(rec)
+
+    # What the tool could measure, from the session records in effect: the last
+    # one before the ticket started and every one inside it.
+    sessions = [r for r in journal if r.get("record") == "session" and _secs(r.get("at")) is not None]
+    before = [s for s in sessions if _secs(s["at"]) <= start]
+    in_effect = before[-1:] + [s for s in sessions if start < _secs(s["at"]) <= end]
+    not_measured = []
+    for m in MEASURES:
+        if not in_effect or any(not (s.get("measures") or {}).get(m) for s in in_effect):
+            not_measured.append(m)
+    models = sorted({str(s.get("model") or "unknown") for s in in_effect})
+
+    # Phases: each transition opens the phase it enters, until the next one.
+    spans = []
+    for i, t in enumerate(transitions):
+        phase = t.get("to")
+        t0 = _secs(t["timestamp"])
+        t1 = _secs(transitions[i + 1]["timestamp"]) if i + 1 < len(transitions) else end
+        if phase == "IDLE":
+            continue
+        spans.append((phase, t0, max(t0, t1)))
+    phases = OrderedDict()
+    for phase, _, _ in spans:
+        phases.setdefault(phase, {"phase": phase, "wall": 0, "human_wait": 0,
+                                  "subagents": OrderedDict(), "retries": 0})
+    for phase, t0, t1 in spans:
+        phases[phase]["wall"] += t1 - t0
+
+    for rec in timed:
+        if rec.get("record") != "turn":
+            continue
+        a0, a1 = _secs(rec.get("idle_since")), _secs(rec.get("at"))
+        if a0 is None or a1 is None or a1 < a0:
+            continue
+        for phase, t0, t1 in spans:
+            phases[phase]["human_wait"] += _overlap(a0, a1, t0, t1)
+
+    def phase_at(s):
+        for phase, t0, t1 in spans:
+            if t0 <= s < t1 or (t0 == t1 == s):
+                return phase
+        return spans[-1][0] if spans and s >= spans[-1][1] else None
+
+    open_runs = {}
+    runs = []
+    for rec in sorted((r for r in timed if r.get("record") == "subagent"),
+                      key=lambda r: _secs(r["at"])):
+        name = str(rec.get("name") or "unknown")
+        if rec.get("event") == "start":
+            open_runs.setdefault(name, []).append(_secs(rec["at"]))
+        elif rec.get("event") == "end" and open_runs.get(name):
+            s0 = open_runs[name].pop(0)
+            runs.append((name, s0, _secs(rec["at"]) - s0))
+    for name, starts in open_runs.items():
+        runs += [(name, s0, None) for s0 in starts]
+    for name, s0, dur in sorted(runs, key=lambda r: r[1]):
+        phase = phase_at(s0)
+        if phase is None:
+            continue
+        sub = phases[phase]["subagents"].setdefault(
+            name, {"runs": 0, "total": 0, "untimed_runs": 0})
+        sub["runs"] += 1
+        if dur is None:
+            sub["untimed_runs"] += 1
+        else:
+            sub["total"] += dur
+
+    back = _backward_edges(tier)
+    backward = 0
+    for t in transitions:
+        if t.get("from") != t.get("to") and "%s->%s" % (t.get("from"), t.get("to")) in back:
+            backward += 1
+            if t.get("from") in phases:
+                phases[t["from"]]["retries"] += 1
+    spent = 0
+    for rec in timed:
+        if rec.get("record") == "spent" and rec.get("ticket") == ticket:
+            spent += 1
+            if rec.get("phase") in phases:
+                phases[rec["phase"]]["retries"] += 1
+
+    out_phases = []
+    for p in phases.values():
+        row = {"phase": p["phase"], "wall": p["wall"], "retries": p["retries"]}
+        if "human_wait" in not_measured:
+            row["human_wait"] = NOT_MEASURED
+            row["agent"] = NOT_MEASURED
+        else:
+            row["human_wait"] = p["human_wait"]
+            row["agent"] = p["wall"] - p["human_wait"]
+        row["subagents"] = NOT_MEASURED if "subagents" in not_measured else dict(p["subagents"])
+        out_phases.append(row)
+
+    totals = {"wall": sum(p["wall"] for p in out_phases),
+              "retries": backward + spent, "untimed": untimed}
+    for k in ("human_wait", "agent"):
+        totals[k] = (NOT_MEASURED if "human_wait" in not_measured
+                     else sum(p[k] for p in out_phases))
+    return {"ticket": ticket, "tier": tier, "closed": closed, "phases": out_phases,
+            "totals": totals, "retries": {"backward_edges": backward, "spent": spent,
+                                          "total": backward + spent},
+            "models": NOT_MEASURED if "model" in not_measured else models,
+            "not_measured": not_measured, "untimed": untimed}
+
+
+# ── Printing ─────────────────────────────────────────────────────────────────
+
+def dur(v):
+    """7m30s, 1h02m03s, 0s — or the words, for a figure that has none."""
+    if not isinstance(v, int):
+        return str(v)
+    h, rest = divmod(max(0, v), 3600)
+    m, s = divmod(rest, 60)
+    if h:
+        return "%dh%02dm%02ds" % (h, m, s)
+    if m:
+        return "%dm%02ds" % (m, s)
+    return "%ds" % s
+
+
+def render(rep):
+    lines = ["daw report %s (%s%s)" % (rep["ticket"], rep["tier"] or "no tier",
+                                       "" if rep["closed"] else ", open"), ""]
+    row = "%-10s %-12s %-12s %-12s %s"
+    lines.append(row % ("phase", "wall", "agent", "human wait", "retries"))
+    for p in rep["phases"]:
+        lines.append(row % (p["phase"], dur(p["wall"]), dur(p["agent"]),
+                            dur(p["human_wait"]), p["retries"]))
+        if p["subagents"] == NOT_MEASURED:
+            lines.append("  subagents: " + NOT_MEASURED)
+        else:
+            for name, s in p["subagents"].items():
+                extra = (", %d untimed" % s["untimed_runs"]) if s["untimed_runs"] else ""
+                lines.append("  subagent %s: %d run%s, %s%s" % (
+                    name, s["runs"], "" if s["runs"] == 1 else "s", dur(s["total"]), extra))
+    t = rep["totals"]
+    lines.append(row % ("total", dur(t["wall"]), dur(t["agent"]), dur(t["human_wait"]),
+                        t["retries"]))
+    lines.append("")
+    r = rep["retries"]
+    lines.append("retries: %d (%d backward edge%s, %d spent)" % (
+        r["total"], r["backward_edges"], "" if r["backward_edges"] == 1 else "s", r["spent"]))
+    lines.append("%d records untimed, left out" % rep["untimed"])
+    models = rep["models"]
+    lines.append("model: " + (models if isinstance(models, str) else ", ".join(models)))
+    if rep.get("parked"):
+        detail = rep["parked"].get("detail")
+        lines.append("parked: %s%s" % (rep["parked"].get("reason"),
+                                       (" — " + str(detail)[:300]) if detail else ""))
+    if rep["not_measured"]:
+        lines += ["", "Not measured on this tool"]
+        lines += ["  - " + WHY[m] for m in rep["not_measured"]]
+    return "\n".join(lines)
+
+
+def report(repo, ticket, as_json):
+    repo = os.path.abspath(repo)
+    try:
+        rep = build(repo, ticket)
+    except NoTicket:
+        print("daw report: no ticket %s in %s" % (ticket, _state_file(repo, ticket)),
+              file=sys.stderr)
+        return 2
+    rep["parked"] = parked(repo, ticket)
+    sys.path.insert(0, _HERE)
+    import daw_worker
+    print(daw_worker.scrub(json.dumps(rep, indent=2) if as_json else render(rep)))
+    return 0
+
+
+def parked(repo, ticket):
+    """Why the ticket waits (#109), from `daw_park.parked_of`, the one reader;
+    None when it does not, or when this checkout has no state of it."""
+    sys.path.insert(0, _HERE)
+    import daw_park
+    try:
+        return daw_park.parked_of(repo, ticket)
+    except Exception:                                         # noqa: BLE001
+        return None
+
+
+def lease(args):
+    """`daw take` and `daw release`: the rules are `daw_lease`'s."""
+    sys.path.insert(0, _HERE)
+    import daw_lease
+    import daw_state
+    root = os.path.abspath(args.repo) if args.repo != "." else (
+        daw_state.find_root() or os.path.abspath("."))
+    try:
+        if args.cmd == "take":
+            said = daw_lease.take(root, args.ticket, args.session, orphan=args.orphan)
+        else:
+            said = daw_lease.release(root, args.ticket, session=args.session)
+    except daw_lease.Refused as why:
+        print("daw %s: %s" % (args.cmd, why), file=sys.stderr)
+        return 2
+    except Exception as exc:                  # noqa: BLE001 — a sentence, never a stack
+        print("daw %s: could not finish (%s: %s); check the ticket's state on origin before "
+              "going on." % (args.cmd, type(exc).__name__, exc), file=sys.stderr)
+        return 2
+    print(said)
+    return 0
+
+
+def parking(args):
+    """`daw park` and `daw unpark`: the rules are `daw_park`'s (#109)."""
+    sys.path.insert(0, _HERE)
+    import daw_park
+    import daw_state
+    root = os.path.abspath(args.repo) if args.repo != "." else (
+        daw_state.find_root() or os.path.abspath("."))
+    try:
+        if args.cmd == "park":
+            if args.go_back:
+                said = daw_park.park_go_back(root, args.ticket)
+            else:
+                question = daw_park._clean(args.question)
+                if not question:
+                    raise daw_park.Refused("--question takes the question, in words")
+                said = daw_park.park(root, args.ticket, "question", question)
+        else:
+            said = daw_park.unpark(root, args.ticket, answer=args.answer, approve=args.approve)
+    except daw_park.Refused as why:
+        print("daw %s: %s" % (args.cmd, why), file=sys.stderr)
+        return 2
+    except Exception as exc:                  # noqa: BLE001 — a sentence, never a stack
+        print("daw %s: could not finish (%s: %s); check the ticket's state on origin before "
+              "going on." % (args.cmd, type(exc).__name__, exc), file=sys.stderr)
+        return 2
+    print(said)
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="daw")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p1 = sub.add_parser("report", help="where a ticket's time went")
+    p1.add_argument("ticket")
+    p1.add_argument("--json", action="store_true")
+    p1.add_argument("--repo", default=".")
+    config = sub.add_parser("config", help="DAW's settings, .daw/config.yml at every level")
+    what = config.add_subparsers(dest="action", required=True)
+    show = what.add_parser("show", help="the effective settings and the level that set each")
+    show.add_argument("--json", action="store_true", help="print them as JSON")
+    show.add_argument("--repo", default=".", help="the repository (default: .)")
+    show.add_argument("--workspace", default=None,
+                      help="the workspace whose .daw/config.yml is the organization level")
+    test = sub.add_parser("test", help="run a block's tests: red before its code, green after")
+    test.add_argument("kind", choices=("red", "green"))
+    test.add_argument("block", type=int)
+    test.add_argument("--repo", default=".", help="the repository (default: .)")
+    take = sub.add_parser("take", help="make a ticket this session's, on origin (#104)")
+    take.add_argument("ticket")
+    take.add_argument("--session", required=True,
+                      help="this session's id, as the session start printed it")
+    take.add_argument("--orphan", action="store_true",
+                      help="take over a ticket whose owner is orphaned: its worktree's "
+                           "leftovers are committed as a checkpoint and the attempt recorded")
+    take.add_argument("--repo", default=".")
+    release = sub.add_parser("release", help="clear a ticket's owner on origin (#104)")
+    release.add_argument("ticket")
+    release.add_argument("--session", required=True,
+                         help="this session's id: a ticket another session owns is refused")
+    release.add_argument("--repo", default=".")
+    check = sub.add_parser("verify", help="the pull request check: recompute the ticket's proof")
+    check.add_argument("--branch", default=None,
+                       help="the pull request's branch (default: the current branch); CI "
+                            "passes it, because its checkout is detached")
+    check.add_argument("--repo", default=".", help="the repository (default: .)")
+    check.add_argument("--json", action="store_true", help="print the checks as JSON")
+    check.add_argument("--today", default=None, help=argparse.SUPPRESS)
+    new = sub.add_parser("new", help="allocate a ticket's ID and push its record")
+    new.add_argument("--tier", required=True,
+                     help="FEATURE, FIX, QUICK-FIX or DISCOVERY (FREE takes no ID)")
+    new.add_argument("--title", required=True, help="the ticket's one-line name")
+    new.add_argument("--issue", default=None,
+                     help="the number of an issue already opened: its record is written "
+                          "without opening another")
+    new.add_argument("--repo", default=".", help="the repository (default: .)")
+    spl = sub.add_parser("split", help="write a multirepo split's parts into the ticket record")
+    spl.add_argument("ticket")
+    spl.add_argument("--part", action="append", required=True,
+                     help="<slug>[:<dep>,<dep>], once per part, in their order")
+    spl.add_argument("--root", default=".", help="the repository (default: .)")
+    prt = sub.add_parser("part", help="set the status of one part of a split ticket")
+    prt.add_argument("ticket")
+    prt.add_argument("part_repo", metavar="repo", help="the part's slug, as its row names it")
+    prt.add_argument("--status", required=True,
+                     help="pending, active, done (once the forge confirms the merge) or "
+                          "\"dropped: <why>\"")
+    prt.add_argument("--root", default=".", help="the repository (default: .)")
+    park = sub.add_parser("park", help="record why a ticket waits on a person (#109)")
+    park.add_argument("ticket")
+    why = park.add_mutually_exclusive_group(required=True)
+    why.add_argument("--question", default=None,
+                     help="the question a person must answer before the ticket goes on")
+    why.add_argument("--go-back", action="store_true",
+                     help="the go-back proposal in .daw-work/goback-proposal.txt waits on "
+                          "its approval")
+    park.add_argument("--repo", default=".")
+    unpark = sub.add_parser("unpark", help="answer a parked ticket and clear it (#109)")
+    unpark.add_argument("ticket")
+    how = unpark.add_mutually_exclusive_group(required=True)
+    how.add_argument("--answer", default=None, help="the answer, journaled for the next run")
+    how.add_argument("--approve", action="store_true", help="approve the parked go-back")
+    unpark.add_argument("--repo", default=".")
+    args = ap.parse_args(argv)
+    if args.cmd in ("park", "unpark"):
+        return parking(args)
+    if args.cmd in ("take", "release"):
+        return lease(args)
+    if args.cmd == "verify":
+        sys.path.insert(0, _HERE)
+        import daw_verify  # same directory
+        return daw_verify.main(args)
+    if args.cmd == "report":
+        return report(args.repo, args.ticket, args.json)
+    if args.cmd == "new":
+        sys.path.insert(0, _HERE)
+        import daw_tickets  # same directory
+        return daw_tickets.main_new(args.repo, args.tier, args.title, args.issue)
+    if args.cmd == "split":
+        sys.path.insert(0, _HERE)
+        import daw_tickets  # same directory
+        return daw_tickets.main_split(args.root, args.ticket, args.part)
+    if args.cmd == "part":
+        sys.path.insert(0, _HERE)
+        import daw_tickets  # same directory
+        return daw_tickets.main_part(args.root, args.ticket, args.part_repo, args.status)
+    sys.path.insert(0, _HERE)
+    if args.cmd == "test":
+        import daw_tests  # same directory
+        return daw_tests.main_test(args.kind, args.block, args.repo)
+    sys.path.insert(0, _HERE)
+    import daw_config  # same directory
+    return daw_config.show(args.repo, args.json, args.workspace)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

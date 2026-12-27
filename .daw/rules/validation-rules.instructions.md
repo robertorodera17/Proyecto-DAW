@@ -1,6 +1,6 @@
 ---
 applyTo: '**'
-version: 1.18.0
+version: 1.23.0
 ---
 
 # Validation Rules — Central Catalog
@@ -70,21 +70,26 @@ test + a clean SAST remain mandatory.
 **Basis:** IEEE 830 (Software Requirements Specification), INVEST (Independent, Negotiable,
 Valuable, Estimable, Small, Testable), EARS (Easy Approach to Requirements Syntax).
 
+A new FEATURE's what is an OpenSpec change, and these rules judge it with their IDs (the table under
+"On an OpenSpec change" below). As written, on a PRD, they apply to a ticket whose state
+has no `what`: one classified before 0.58.0, which keeps its PRD until its CLOSEOUT (its format is
+in `.daw/LEGACY-PRD.md`), and to the split and multirepo index files.
+
 ### FAIL rules
 
 | ID | Check | Precise description | Basis |
 |---|---|---|---|
 | F-PRD-01 | FR with no AC | Every functional requirement (FR-xx) must have at least one acceptance criterion (AC-xx) validating it, and the AC must **name** it — the check looks for the FR's own identifier inside the criterion's text, because "validates it" is not something a script can read any other way. Write `- AC-01 (FR-01): …`. If an FR is named by no AC → FAIL. | IEEE 830 §4.3.1: every requirement must be verifiable. INVEST: Testable. If you cannot verify it, you cannot ship it. |
-| F-PRD-02 | Non-binary AC | Every acceptance criterion must be evaluable as PASS or FAIL without ambiguity. It must follow the pattern: "Given [context], when [action], then [measurable result]". If an AC says "works correctly", "behaves appropriately" or uses any unmeasurable adjective → FAIL. | BDD: acceptance criteria are verifiable contracts. An ambiguous AC produces divergent implementations. |
+| F-PRD-02 | Non-binary AC | Every acceptance criterion must be evaluable as PASS or FAIL without ambiguity: its response names an observable, measurable result. Its shape is EARS (F-PRD-09); this rule judges what the shape holds. If an AC says "works correctly", "behaves appropriately" or uses any unmeasurable adjective → FAIL. | Acceptance criteria are verifiable contracts. An ambiguous AC produces divergent implementations. |
 | F-PRD-03 | NFR with no metric | Every non-functional requirement (NFR-xx) must include a quantitative value. Valid examples: "< 500ms p95", "99.9% uptime", "≥ 80% coverage". Invalid examples: "fast", "secure", "scalable", "highly available". | IEEE 830 §3.4: NFRs must be measurable. "Fast" is not a requirement, it is a wish. Without a number there is no possible acceptance criterion. |
 | F-PRD-04 | Empty "Out of Scope" | For tier FEATURE: the "Out of Scope" section must exist and contain at least one explicit item. If the section is missing or empty → FAIL. | The #1 cause of scope creep is not defining what is NOT included. Whatever is not explicitly excluded is assumed to be included. |
 | F-PRD-05 | Non-unique IDs | Every FR, NFR and AC must have a unique identifier (FR-01, NFR-01, AC-01). If there are duplicate or missing IDs → FAIL. A **split child** (`prd-{TICKET}{letter}.md` with a sibling `prd-{TICKET}.md` that has `\| Status \| Split \|` and a row for it) keeps the global AC ids its index assigns (F-PRD-11), so its ACs are checked against exactly that row instead of from AC-01: an assigned AC absent, or an AC the row does not assign → FAIL, naming it. Its FR and NFR still count from 01. | Without unique IDs there is no traceability. You cannot link PRD → spec → test → code. |
 | F-PRD-06 | Ambiguous verb | Requirements must use defined imperative verbs: "must", "must not". If a requirement uses "should", "could", "may", "ideally", "it is recommended" → FAIL. | IEEE 830 §3.1: "shall" for mandatory; "should" is forbidden in requirements because it creates contractual ambiguity. A requirement that "should" be met is a requirement that can be ignored. |
 | F-PRD-07 | Undeclared dependencies | If an FR references another module, an external service, or an existing feature, that dependency must be listed in the "Dependencies" section. If there are undeclared cross-references → FAIL. | Undeclared dependencies cause implementation blockers and integration errors. |
 | F-PRD-08 | Missing structural section | The PRD must contain ALL of these sections: Context and Problem, Goals, Functional Requirements, Non-Functional Requirements, Acceptance Criteria, Out of Scope (FEATURE), Dependencies. If any is missing → FAIL. | A structurally incomplete PRD cannot be validated. Missing sections are requirements nobody thought about. |
-| F-PRD-LOOP | Corrective loop at its ceiling | The PRD header's `Loops since last human decision` reached 3 (falling back to `PRD loops` when a document predates the second counter). **Two numbers on purpose:** `PRD loops` is the running total, never reset, so six months on the document can say what it cost; the ceiling measures rounds since a person last decided something, because a round the model drove and a round a reviewer asked for are not the same event — and a review comment is already the decision this ceiling exists to provoke. The loop is mandatory while it converges; three rounds without converging means what is missing is a decision nobody wrote down, not another pass. → FAIL, and the way past it is a human answering, with the counter reset and their answer recorded. | Under `autonomy: minimal` this is one of the three stops that have no mode. A counter incremented and compared to nothing is a tally, not a stop. |
+| F-PRD-LOOP | Corrective loop at its ceiling | The PRD header's `Loops since last human decision` reached `limits.gate-attempts` of the config (3 unless the organization or the repository lowers it, #109) (falling back to `PRD loops` when a document predates the second counter). **Two numbers on purpose:** `PRD loops` is the running total, never reset, so six months on the document can say what it cost; the ceiling measures rounds since a person last decided something, because a round the model drove and a round a reviewer asked for are not the same event — and a review comment is already the decision this ceiling exists to provoke. The loop is mandatory while it converges; three rounds without converging means what is missing is a decision nobody wrote down, not another pass. → FAIL, and the way past it is a human answering, with the counter reset and their answer recorded. | Under `autonomy: minimal` this is one of the three stops that have no mode. A counter incremented and compared to nothing is a tally, not a stop. The same number counts each validation that is not `--check`: at that many failures of one artifact the ticket is parked with `gate-limit` until `daw.py unpark`. |
 | F-PRD-10 | Split that does not partition the original | **Only for a split index** (`Status: Split`). The index must declare `Acceptance criteria to cover` and each sub-ticket row must list the ACs it takes. An AC taken by nobody, by two, or handed out above the declared count, → FAIL. The count is everything the parts must cover — the source document's criteria plus whatever DEFINE added with the user — and it is checked against the rows beneath it, which is what it was not: an index declared 22 where its source had 17 and the receipt vouched for "the 22 of the original". The index is judged by this rule alone. | The split protocol REPLACES the parent with the index, so the original AC list is gone the moment it lands and "did the parts cover the whole?" stops being answerable from anything. This is the only place it can be asked. |
-| F-PRD-12 | Family table that cannot be held to | **Only for a multirepo index** (`Status: Multirepo split`). Every row is `\| owner/repo \| TICKET \| scope \| depends on \| status \|`: at least two well-formed rows, every row naming a full `owner/repo` slug and a child ticket id, every dependency resolving to another listed repo, every `Status` cell speaking the fixed vocabulary (`active`, `pending`, `done`, `dropped: <why>`, `done (unverified: <why>)`), and a `dropped:` carrying its reason. A row the parser cannot read → FAIL, quoted. | The rows are promises the family write gate reads — a row may say `done` only when the forge confirms that repo's child PR merged. A row the gate cannot parse is a part of the initiative the gate cannot hold, so shape is coverage here, not style. |
+| F-PRD-12 | Family table that cannot be held to | **Only for a multirepo index** (`Status: Multirepo split`). Every row is `\| owner/repo \| TICKET \| scope \| depends on \| status \|`: at least one well-formed row, every row naming a full `owner/repo` (or `org/project/repo`) slug and a child ticket id, every dependency resolving to another listed repo, every `Status` cell speaking the fixed vocabulary (`active`, `pending`, `done`, `dropped: <why>`, `done (unverified: <why>)`), and a `dropped:` carrying its reason. A row the parser cannot read → FAIL, quoted. | The rows are promises the family write gate reads — a row may say `done` only when the forge confirms that repo's child PR merged. A row the gate cannot parse is a part of the initiative the gate cannot hold, so shape is coverage here, not style. |
 | F-PRD-11 | Sub-PRD renumbers its index's criteria | **Only for a split index**, and only for sub-PRD files that already exist next to it. AC ids are global across a split: a part assigned AC-09..AC-17 carries those ids, it does not restart at AC-01. A sub-PRD on disk that never names an AC its index assigns it → FAIL, naming both numberings. | Measured on a live split: the index said "b takes AC-09..AC-17", the sub-PRD restarted at AC-01, and every cross-reference between the two documents had two possible answers. F-PRD-10 forces the partition onto the index; this holds the parts to the same names, because a convention enforced on one side of a seam is a defect factory on the other. |
 | F-PRD-09 | AC not in EARS form | Every acceptance criterion must match one of the five EARS patterns (see below). An AC that matches none → FAIL, quoting it and naming the pattern it most likely wants. **Does not apply to DISCOVERY**, whose PRDs are exploratory, or to QUICK-FIX, whose artifact is the 4-line fix-brief. | EARS (Easy Approach to Requirements Syntax, Rolls-Royce) turns a criterion into a shape a reader can check rather than a sentence they have to interpret. It is what AWS's Kiro adopted for spec-driven work with agents, for the same reason: a template makes an *absent* case visible, and free prose does not. |
 
@@ -125,6 +130,31 @@ AC-04  IF the classifier is unavailable, THEN THE system SHALL queue the ticket 
 `SHALL` and not "should": F-PRD-06 already forbids the ambiguous verbs, and EARS uses the one it
 demands.
 
+### On an OpenSpec change
+
+A FEATURE's what is the OpenSpec change
+`openspec/changes/{ticket-lowercase}-{short-name}/` (`proposal.md` and `specs/{capability}/spec.md`). The rules below move onto it **with their IDs**, so everything that cites them
+holds; each judges, in the change:
+
+| Rule | Judges, in the change |
+|---|---|
+| `F-PRD-01` | every `FR` requirement (`### Requirement: FR-NN <name>`) has at least one `AC` scenario (`#### Scenario: AC-NN <name>`) under it |
+| `F-PRD-02` | every scenario's THEN names an observable, measurable result |
+| `F-PRD-09` | every scenario, its bullets read as one sentence, matches one of the five EARS patterns; on a failure it names the closest pattern |
+| `F-PRD-03` | every `NFR` requirement's statement states a quantitative value |
+| `F-PRD-04` | `proposal.md` has a non-empty Out of Scope |
+| `F-PRD-05` | FR, NFR and AC identifiers are unique across the change |
+| `F-PRD-06` | requirement statements bind with SHALL, MUST, SHALL NOT or MUST NOT, never should, could or may |
+| `F-PRD-07` | what a requirement depends on is listed under the proposal's Dependencies |
+| `F-PRD-08` | the proposal's sections (Why, Goals, What Changes, Out of Scope, Dependencies, Impact) and at least one requirement exist |
+| F-PRD-LOOP | the validation-round counter, the same ceiling, read from `proposal.md`'s header (`Define loops`, `Loops since last human decision`) |
+| W-PRD-01 to 06 | the same warnings, on the same elements; W-PRD-04's unwanted-behaviour check runs on the scenarios, where the ACs are |
+
+F-PRD-10, 11 and 12 stay on DAW's split and multirepo index files, unchanged: each sub-ticket of a
+split, or of a family, gets its own change. The report is `proposal.validation.md` inside the change,
+and the `define` receipt seals every other file of the change, so an edit to any of them drops the
+gate. For a ticket with no `what` in its state, the rules judge its PRD exactly as written above.
+
 ---
 
 ## 2. Spec and Fix-Plan Validation (`daw-validate-spec`)
@@ -159,7 +189,7 @@ completeness principle (every design decision must be documented).
 | F-SPEC-09 | Input with no validation | Every block that receives user input must specify validation rules: type, maximum length, format, allowed values. If the block accepts input and does not document validation → FAIL. | OWASP Top 10 A03 (Injection). Input with no documented validation = input with no implemented validation = a vulnerability. |
 | F-SPEC-10 | No error handling | Every block must document which errors can occur and how they are handled (error code, message, action). If a block has no error-handling section → FAIL. **A block with no error conditions of its own says so, in one bullet** ("Sin condiciones de error propias: …", "None — …"), and that declaration satisfies this rule and counts as zero errors for F-SPEC-16. It is refused where it cannot be true: a block that takes input or touches a schema has at least one way to receive that data wrong. Round 6 measured the cost of not accepting it — the truth fit nowhere (prose fails this rule, a bullet fails F-SPEC-16), so a static-render block grew a 404 belonging to another block, with its test, to please the gate. | Undocumented error handling gets implemented ad hoc: every developer invents their own format, errors get swallowed, and the user sees inconsistent messages or stack traces. |
 | F-SPEC-11 | Undocumented dependencies between blocks/steps | The spec (or fix-plan) must have a dependencies section stating which blocks (FEATURE) or steps (FIX) depend on which. If blocks or steps reference other blocks' entities/services with no declared ordering → FAIL. | Without a dependency order, parallel implementation causes merge conflicts and integration errors. |
-| F-SPEC-LOOP | Corrective loop at its ceiling | The spec header's `Loops since last human decision` reached 3. Same rule and same reason as `F-PRD-LOOP`. | Same. |
+| F-SPEC-LOOP | Corrective loop at its ceiling | The spec header's `Loops since last human decision` reached `limits.gate-attempts` (3 by default). Same rule and same reason as `F-PRD-LOOP`. | Same. |
 | F-SPEC-16 | Documented error with no test | **Every error a block documents under F-SPEC-10 must appear in that block's test list (F-SPEC-06).** Count them: fewer tests naming an error condition than errors documented → FAIL, naming which ones are unaccounted for. | This is the same standard F-VER-04 already applies — every input path needs a sad-path test — moved to the phase where it can still be met. F-SPEC-10 makes the errors *written down*; without this rule nothing makes them *tested*, so a spec passes PLAN with a full error section and a happy-path-only test list. VERIFY then catches it two phases later, when the code exists and the test can no longer be written first: a test added to cover an error path that already works documents the status quo, which is exactly what Rule #-1 in `testing.instructions.md` says proves nothing. The gap is not in CODE. It is here. |
 
 ### 2.4 Spec ↔ PRD consistency
@@ -176,12 +206,13 @@ completeness principle (every design decision must be documented).
 | F-SPEC-14 | Fix with no regression test | Every fix-plan must include at least one test reproducing the original bug. If there is no regression test → FAIL. | A fix with no regression test will break again. The test must fail BEFORE the fix and pass AFTER. Standard practice in every engineering team. |
 | F-SPEC-15 | Fix-plan with no rollback plan | For tier FIX: the fix-plan must include rollback steps and the indicators for when to apply them. If reverting really is trivial, the section still has to exist and say so explicitly. Absent → FAIL. | A fix that reaches production with no thought about reverting it can end up worse than the defect. Standard in incident management (ITIL, Google SRE). If a change is too small to deserve a rollback plan, it is a QUICK-FIX, not a FIX. |
 
-### 2.6 The OpenSpec bridge (only under `spec-format: openspec`)
+### 2.6 The OpenSpec bridge
 
-Run only when the project's `.daw/config.yml` says `spec-format: openspec` (`/daw-init`). A project
-without the file, or with `spec-format: daw`, never sees them. Like `F-SPEC-LOOP`, they sit outside
-the numbered rules and the summary below. They hold every FEATURE spec; a FIX fix-plan answers to
-an RCA, not to a change, and is held to them only when it names a change itself.
+Like `F-SPEC-LOOP`, these sit outside the numbered rules and the summary below. They hold every
+FEATURE spec of a ticket whose state records `what: openspec`. A FIX fix-plan answers to
+an RCA, not to a change, and a ticket with no `what` (classified before 0.58.0) to its PRD: each is
+held to them only when its spec names a change itself. A state that cannot be read fails
+`F-SPEC-OS-01`; it is never read as the legacy path.
 
 | ID | Check | Precise description | Basis |
 |---|---|---|---|
@@ -319,10 +350,12 @@ To suppress a Medium finding as a false positive or an accepted risk:
 |---|---|---|---|
 | F-VER-01 | AC with no passing test | **Every AC in the PRD must have at least one test validating it, and that test must be passing.** If an AC has no test, or the test exists but fails → FAIL. **On FIX** with no PRD passed or found for the ticket, there is no AC to check: the row passes and says that the fix-plan's steps and tests are the contract (F-VER-02 and F-VER-06 hold the report to them). A PRD that exists is checked as for any tier. | The AC is the contract with the user. Without a test validating it, there is no evidence it works. |
 | F-VER-02 | Spec task not implemented | **Every task/block in the spec, or step in the fix-plan, must be implemented.** If a whole block or a fix-plan step has no corresponding code → FAIL. **On FIX** the steps are the numbered items under the fix-plan's `## Solution — steps`, and the report names each as `Step N`; a step it does not name, or names on a failing line (`❌`, `fail`), is a FAIL that names it. A fix-plan with no numbered step is a FAIL, never "all 0". | The spec is the approved plan. Partial implementation = an incomplete feature = a bug. |
-| F-VER-03 | Test coverage below the floor | **Line, branch and function coverage must each be at or above the project's floor**, read from `AGENTS.md` §Testing. Where the project states none, `.daw/rules/testing.instructions.md` supplies 80/80/80 as the default. If any is below → FAIL. | The floor belongs to the project, which is what F-TEST-05 says in the same catalog: a report that chooses its own floor passes itself, and a rule that hardcodes one calls a project with a 70% floor both PASS and FAIL depending on which of the two rules you read. Verify the numbers are met, not just that "there are tests". |
+| F-VER-03 | Test coverage below the floor | **Line, branch and function coverage must each be at or above the project's floor**, read from `AGENTS.md` §Testing. Where the project states none, `.daw/rules/testing.instructions.md` supplies 80/80/80 as the default. If any is below → FAIL. **With `tests.coverage` set and a measured receipt that holds (F-VER-08), the numbers are the measured totals and the report's are ignored**; a figure the format does not carry (Cobertura's functions) is not asked for and is said to be not measured. Without it, the numbers are the report's, and the row says they were reported by the model, not measured. | The floor belongs to the project, which is what F-TEST-05 says in the same catalog: a report that chooses its own floor passes itself, and a rule that hardcodes one calls a project with a 70% floor both PASS and FAIL depending on which of the two rules you read. Verify the numbers are met, not just that "there are tests". |
 | F-VER-04 | No sad-path tests | **Every endpoint or function accepting input must have at least one test with invalid input.** If there are only happy-path tests → FAIL. | The worst bugs live in edge cases and sad paths. Testing only the happy path tests only 20% of the real behavior. |
 | F-VER-05 | Lint/type checker fails | If the project has a linter or type checker configured and there are errors → FAIL. | Lint/type errors indicate code that can fail at runtime. You cannot verify code that does not compile or pass lint. |
 | F-VER-06 | Spec tests not implemented | **Every test listed in the spec must exist and pass.** If the spec says "test: creating a product with an empty name returns 400" and that test does not exist → FAIL. The names are read **only from the spec's `Required tests`**, and only names: a path is not a test. Reading the whole document counted `tests/fakes.py` — which holds no test — among the promises, and round 6 watched the FAIL be closed by adding the file names to the report, which is what the rule had misread. **On FIX** the tests are the bullets under the fix-plan's `## Tests`: one that opens with a `test_x` name is held to that name, and one that is only a description is held to its position, `Test N` (`Test 1` is the regression test the template lists first), not on a failing line. A sentence has no stable name, and matching its words would break on any rewording. A missing or failing test is a FAIL that names it. | The spec's tests are quality commitments the user approved. Not implementing them is breaching the spec. |
+| F-VER-07 | Block tests not proven by a run | **Every block of the spec needs a green receipt that `daw test green <block>` wrote** (`daw/tickets/<ID>/receipts/test-green-<N>.json`, witnessed in the ticket's journal): it ran the block's Required tests and then the whole suite with `tests.local.command`, and both passed. The receipt records the sha256 of every production file of every block; a file whose bytes changed since makes it **stale** → FAIL naming the file, until `daw test green` runs again. A block with no receipt, or one the journal does not witness → FAIL. A `skipped` receipt (the command could not start) or no `tests.local.command` at all is **not proven**: FAIL under `tests.local.required: true`, a warning otherwise. | The other rules read the model's report of its run; this one reads a run DAW made with the command the project declared. Bytes rather than times, so a write through the shell, which the pre hook cannot stop (`docs/RATIONALE.md` decision 11), still makes the receipt stale. |
+| F-VER-08 | Coverage not measured, under the floor on the change, or lower than the merge base | **With `tests.coverage` set** (`report`, `format` `lcov` or `cobertura`, `floor`, 90 when unset), `daw test green <block>` reads the report the whole suite's run wrote (older than the run's start, missing, empty, malformed, with a DOCTYPE or an ENTITY, over 64 MB, outside the repository or through a symlink: **not measured**) and writes the receipt `test-coverage.json`, witnessed in the journal: the report's sha256, the sha256 of every file it measures, the totals, the lines the change adds or changes against its merge base with the default branch (`git diff -U0 --no-renames`, counted only where the report lists the line as coverable), and the merge base's total line coverage, measured once per merge base by the same command in a temporary worktree (`test-coverage-base.json`). No receipt, one the journal does not witness, one that measured nothing, or one whose measured files' bytes changed since → FAIL as **not measured**, never as 0% or 100%. The change's lines covered under `floor` → FAIL naming each file and its uncovered lines. Total line coverage lower than the merge base's → FAIL with both numbers; a merge base that could not be measured is a warning, and only the floor on the change is judged. A `floor` lower than the merge base's `.daw/config.yml` → FAIL. A change with no coverable line passes and says so. A pass gives the measured numbers and names the ones the format does not report. **Without `tests.coverage`**: a warning that coverage is the model's report, not measured. | The coverage numbers were the model's account until #155: this reads the report the project's own command wrote, at the moment DAW ran it, and holds it to the bytes it measured. The floor is on the change, so a legacy codebase is not refused for its past, and the total against the merge base is what "never lower coverage" means. |
 
 ### WARNING rules
 
@@ -338,14 +371,43 @@ To suppress a Medium finding as a false positive or an accepted risk:
 **Applies in:** the CODE phase, before the `tests` gate is claimed.
 **Artifact:** `docs/daw/reports/tests-{ticket}.md`.
 
-**DAW does not run your suite, and this section does not pretend otherwise.** It does not know
-whether this is pytest or jest or a monorepo with five runners, in what directory, with which
-environment; being wrong about that in somebody else's repository is what `docs/RATIONALE.md`
-decision 2 refuses. The numbers below are the model's account of a run it did.
+**This section judges the model's report, not a run DAW made.** DAW runs the project's tests itself
+only through the command the project declares (`tests.local`: `daw test red|green <block>`, read by
+the pre hook and by F-VER-07 in §5). The counts below are still the model's account of a run it
+did, and so is coverage unless `tests.coverage` is set, when F-TEST-04 reads the figures
+`daw test green` measured from the coverage report (F-VER-08 in §5): guessing a runner, a directory or an environment in somebody
+else's repository is what `docs/RATIONALE.md` decision 2 refuses.
 
 What stops being optional is the account. `tests: true` used to be a sentence — no runner, no
 command, no numbers, no names, nothing anyone could reproduce or act on. These rules make the report
 a document; whether it is a true document remains the reader's judgement, and every run says so.
+
+### The runs DAW makes (`daw test`, #114)
+
+With `tests.local.command` set in `.daw/config.yml`, DAW runs the tests itself, as an argument list
+with no shell and `tests.local.timeout-minutes` as its limit:
+
+- **`daw test red <N>`**, before Block N's code: every test the block's **Required tests** names
+  (the bullet's first token in backticks, e.g. `` `tests/test_x.py::test_y` ``) must exist (its
+  file matches `tests.local.paths`, is on disk and holds the test's name) and, run alone, must
+  fail. A missing test exits 2 naming it and writes no receipt; a test that already passes, or
+  one that times out, is refused. A bare name (`` `test_y` ``) is looked for in the block's test
+  files and, when `select` hands `{tests}` over as positional arguments (pytest's `{tests}`, not
+  go's `-run {tests}`), is passed as `path::name` of the file that holds it, so the runner never
+  reads it as a path it cannot find. Under an option (`-run {tests}`, or the npm proposal's
+  `--testNamePattern={tests}`) the runner selects by name, so `path::name` reaches it as the name
+  alone. The receipt `test-red-<N>.json` records the command, the selection, the exit code,
+  the duration and the failing tests.
+- **The pre hook**, in CODE: a write to a production file of the block in progress (a file the
+  block lists that does not match `tests.local.paths`; the block after the last `block` record of
+  the journal) is refused, naming the block and `daw test red <N>`, until that red receipt
+  exists and the journal witnesses it.
+- **`daw test green <N>`**, before the block is marked done: the block's tests together, then the
+  whole command with no selection, must pass; a failure exits 2 quoting the runner's lines that
+  name it. Its receipt is what F-VER-07 reads.
+- **Skipped**: a command that cannot start (not found, not executable, exit 126 or 127) leaves a
+  `skipped` receipt and exit 3. It is not proven: the pre hook and F-VER-07 refuse it under
+  `tests.local.required: true` and report it otherwise.
 
 ### FAIL rules
 
@@ -354,7 +416,7 @@ a document; whether it is a true document remains the reader's judgement, and ev
 | F-TEST-01 | Run not reproducible | The report must name the **runner** and the **exact command**. Missing either → FAIL. | A result nobody can re-run is an anecdote. This is also the only verification available to a human in ten seconds, which is the whole point of writing it down. |
 | F-TEST-02 | Counts absent or impossible | Total, passed and failed must be present, and `passed + failed + skipped` must equal `total`. Missing or contradictory → FAIL. | Arithmetic is the one thing a report cannot get wrong quietly. A count that does not add up is a report about two different runs. |
 | F-TEST-03 | Failure with no name | Every reported failure must be identified by its test ID. A count with no names → FAIL. | The corrective loop needs something to work from. "3 failed" tells nobody which three. |
-| F-TEST-04 | Coverage incomplete or under the floor | Line, branch and function coverage must each be stated as a number, and each must be at or above the floor. Missing one, or under → FAIL. | One coverage number hides the other two: a suite can touch every line and no branch. Under the floor is the condition the loop exists for. |
+| F-TEST-04 | Coverage incomplete or under the floor | Line, branch and function coverage must each be stated as a number, and each must be at or above the floor. Missing one, or under → FAIL. With a measured receipt (`tests.coverage`, F-VER-08), the measured figures replace the report's, and a figure the format does not carry (Cobertura's functions) is not asked for: the row says it is not measured. Without one, the row says the numbers were reported by the model, not measured. | One coverage number hides the other two: a suite can touch every line and no branch. Under the floor is the condition the loop exists for. |
 | F-TEST-05 | Floor not stated or not sourced | The report must state the coverage floor and where it comes from (`AGENTS.md`, the spec). Absent → FAIL; stated without a source → WARNING. | A report that chooses its own floor passes itself. The floor belongs to the project. |
 | F-TEST-07 | More than one run in one report | A count or coverage field appearing twice (a per-suite breakdown). Every rule reads the first value it finds, so a second suite is not checked at all → FAIL. | A green unit suite above a red integration suite was read as the unit suite alone, with five failures on the page nobody counted. |
 | F-TEST-08 | A red run earning the gate | `Failed` greater than zero → FAIL. `daw-test`'s own criterion is 0 failing tests, and the validator that writes the gate's receipt was not checking it. | A report of a red run does not earn the tests gate, however complete the report is. |
@@ -415,9 +477,9 @@ orders instead — a document no gate reads, competing with the spec for authori
 | Threat Model | 7 | 2 | 9 |
 | SAST | 19 | 1 | 20 |
 | Test Run Report | 8 | 1 | 9 |
-| Module Verify | 6 | 3 | 9 |
+| Module Verify | 8 | 3 | 11 |
 | ADR | 5 | 2 | 7 |
-| **Total** | **73** | **18** | **91** |
+| **Total** | **75** | **18** | **93** |
 
 ---
 

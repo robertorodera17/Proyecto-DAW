@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """DAW — parallel tickets without shared state: one worktree per ticket.
 
-A DAW run's whole state lives in its working tree — `.daw-state.json` is
-gitignored, receipts live beside it — so two tickets in one directory would
-fight over one state file, and the second would clobber the first. Git
+A DAW run's state lives in its working tree — the ticket's state on its
+branch, receipts and the journal beside it, gitignored — so two tickets in one
+directory would fight over one checkout, and the second would clobber the first. Git
 worktrees are the answer the tool already ships: each ticket gets its own
 working tree, its own state born fresh, its own branch, and the SAME hooks
 and gates (the checkout carries `.daw/` and the tool's wiring, because they
@@ -165,7 +165,9 @@ def list_wt(root):
     for path, head, branch in trees:
         ticket, phase = "—", "—"
         try:
-            st = json.load(open(os.path.join(path, ".daw-state.json"), encoding="utf-8"))
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import daw_state
+            st = json.load(open(daw_state.state_path(path), encoding="utf-8"))
             ticket = st.get("ticket") or "—"
             phase = st.get("phase") or st.get("state") or "—"
         except (OSError, ValueError):
@@ -211,7 +213,9 @@ def close_wt(root, ticket, drop):
                          "your forge, close with `--drop \"merged en <forge>: "
                          "<link>\"` so the record says where."
                          % (url[:80] or "?", ticket))
-        pr = _fip._merged_child_pr(slug, ticket)
+        pr, forge_err = _fip._merged_child_pr(slug, ticket)
+        if forge_err:
+            return _fail(_fip._unasked(slug, ticket, forge_err))
         if pr is None:
             return _fail("no MERGED pull request names %s at the forge — a worktree "
                          "does not close on anyone's word. If the work is being "

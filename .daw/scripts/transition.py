@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """DAW's sanctioned FSM transition primitive.
 
-Prints the COMPLETE JSON of the next .daw-state.json for ONE phase transition to
-stdout, ready to paste into a `Write` tool call. Read-only: it does NOT write the
-state. The actual write is done by the model with `Write`, which the PreToolUse
-hook validates.
+Builds the COMPLETE JSON of the next state for ONE phase transition and, with
+`--write`, lands it: the one writer of a ticket's `daw/tickets/<ID>/state.json`
+(#102), which it commits on the ticket's branch until the pull request opens.
+Without `--write` it only prints the state (a legacy ticket's file is still
+written by the model's `Write`, which the PreToolUse hook validates).
 
 It builds the transition deterministically (reads the state from disk, appends
 {timestamp, from, to, action} at the END of history, sets phase + gates) and
@@ -26,17 +27,26 @@ free text (e.g. a title with spaces) through shell args broke the quoting, so
 `--set` was removed.
 """
 import argparse
+import atexit
+import hashlib
 import importlib.util
 import json
 import os
 import re
+import shutil
 import sys
-from datetime import datetime, timezone
 
 _HERE = os.path.dirname(os.path.abspath(__file__))   # <repo>/.daw/scripts
 _DAW  = os.path.dirname(_HERE)                       # <repo>/.daw   (the method)
 _REPO = os.path.dirname(_DAW)                        # <repo>        (the root)
 _VALIDATOR = os.path.join(_HERE, "validate-transition.py")
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import daw_lease  # noqa: E402  (the push, the owner and the lease, #104)
+import daw_receipt  # noqa: E402  (the one clock, and the author)
+import daw_state  # noqa: E402  (where the state is, #102)
+import daw_worker  # noqa: E402  (no credential in what a run writes, #111)
+import subprocess  # noqa: E402
 _DEFAULT_GRAPH = os.path.join(_DAW, "rules", "transition-graph.json")
 
 def _tiers(graph=None):
@@ -59,43 +69,193 @@ def _tiers(graph=None):
 
 
 def _default_state():
-    """Resolve the path of `.daw-state.json`.
+    """The state this checkout's next transition reads (#102).
 
-    The state is **runtime of the target repo**, never of the method. That holds
-    whether DAW is vendored into the repo (drop-in) or comes from a plugin
-    installed elsewhere: in both cases the state goes at the root of the repo you
-    are working in.
-
-    Resolution order:
-      1. $CLAUDE_PROJECT_DIR — exported by the harness. The normal path.
-      2. Walk up from the cwd looking for `.daw/` or `.git/`.
-      3. Error. We do NOT guess: in plugin mode, deriving the root from this
-         script's location would write the state inside the plugin and
-         contaminate every repo that uses it.
+    The state is **runtime of the target repo**, never of the method, and the
+    resolver in `daw_state.py` says where it is: the ticket's file on its
+    branch, the CLASSIFY file, an open legacy ticket's file, or — at IDLE — the
+    CLASSIFY file a new ticket starts in. The root is $CLAUDE_PROJECT_DIR, else
+    the first directory above the cwd holding `.daw/` or `.git` (a file in a
+    worktree). We do NOT guess from this script's location: in plugin mode
+    that would write the state inside the plugin.
     """
-    base = os.environ.get("CLAUDE_PROJECT_DIR")
-    if base:
-        return os.path.join(base, ".daw-state.json")
-
-    cur = os.getcwd()
-    while True:
-        # `.git` EXISTS, rather than `.git` is a directory. In a worktree it is a
-        # file holding a gitdir pointer, and `isdir` walked straight past it: a
-        # sibling worktree (the layout the boot itself tells you to create) could
-        # not resolve a root at all, and a worktree nested inside another repo
-        # resolved to the ENCLOSING one — the ticket's state landing in a
-        # different checkout than the ticket.
-        if os.path.isdir(os.path.join(cur, ".daw")) or os.path.exists(os.path.join(cur, ".git")):
-            return os.path.join(cur, ".daw-state.json")
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            break
-        cur = parent
-
+    root = daw_state.find_root()
+    if root:
+        return daw_state.state_path(root)
     raise SystemExit(
         "Could not determine the repo root. Run the helper from inside the "
-        "repository, or pass --state <path>/.daw-state.json explicitly."
+        "repository, or pass --state <path> explicitly."
     )
+
+
+# ── Git: the ticket's branch and DAW's commits (#102) ────────────────────────
+
+_GIT_ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+
+
+def _git(root, *args, timeout=60):
+    """(code, stdout, stderr) of git in `root`, never prompting: stdin closed."""
+    try:
+        r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, env=_GIT_ENV, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, "", "git %s did not finish in %ds" % (args[0] if args else "", timeout)
+    except OSError as exc:
+        return 127, "", str(exc)
+    return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+
+
+def signing_blocked(root):
+    """Why a signed commit cannot be made here without a prompt, or None.
+
+    Asked before anything is written. When the repository's git config signs
+    commits, a throwaway commit of the empty tree is signed with stdin closed,
+    no terminal prompt and a timeout; if that fails, so would DAW's commit. The
+    signing is never turned off: the transition stops instead.
+    """
+    code, out, _ = _git(root, "config", "--bool", "commit.gpgsign")
+    if code != 0 or out != "true":
+        return None
+    code, tree, err = _git(root, "mktree")
+    if code != 0:
+        return "git could not build the empty tree to try the signature (%s)" % (err or code)
+    code, _, err = _git(root, "commit-tree", "-S", "-m", "daw: signing probe", tree, timeout=20)
+    if code == 0:
+        return None
+    return ("this repository signs commits (commit.gpgsign), and signing one now fails without "
+            "a prompt DAW can show: %s. Unlock the key (gpg-agent, ssh-agent) or sign from a "
+            "terminal that can ask, then run the transition again. DAW never turns signing off."
+            % (err.splitlines()[-1] if err else "exit %d" % code))
+
+
+def _commit_folder(root, ticket, frm, to):
+    """Commit `daw/tickets/<ID>/` and nothing else. None, or git's reason."""
+    rel = "%s/%s/" % (daw_state.TICKETS, ticket)
+    code, _, err = _git(root, "add", "--", rel)
+    if code != 0:
+        return err or "git add failed"
+    if _git(root, "diff", "--cached", "--quiet", "HEAD", "--", rel)[0] == 0:
+        return None                      # nothing of DAW's changed
+    msg = "\U0001f527 chore(daw): %s \u2192 %s (%s)" % (frm, to, ticket)
+    code, _, err = _git(root, "commit", "--only", "-m", msg, "--", rel, timeout=120)
+    if code != 0:
+        # The refused state leaves the index too, or a plain commit records it.
+        _git(root, "reset", "--quiet", "--", rel)
+        return err or "git commit failed"
+    return None
+
+
+def _head(root):
+    code, out, _ = _git(root, "rev-parse", "--verify", "--quiet", "HEAD")
+    return out if code == 0 else None
+
+
+def _commit_and_push(root, ticket, frm, to):
+    """Commit the folder and push the ticket branch to origin (#104). None, or
+    the reason it did not land; a push origin rejected leaves no commit behind."""
+    before = _head(root)
+    reason = _commit_folder(root, ticket, frm, to)
+    if reason:
+        return reason
+    after = _head(root)
+    if after is None or after == before:
+        return None                      # nothing committed, nothing to push
+    note = daw_lease.no_origin(root)
+    if note:
+        print(note, file=sys.stderr)
+        return None
+    branch = daw_state.current_branch(root)
+    reason = daw_lease.push(root, branch, after) if branch else None
+    if reason is None:
+        return None
+    # Rejected: the commit is undone, so the folder is what it held before.
+    rel = "%s/%s/" % (daw_state.TICKETS, ticket)
+    if before:
+        _git(root, "update-ref", "-m", "daw: push rejected", "HEAD", before, after)
+        _git(root, "reset", "--quiet", "--", rel)
+    return "the push to origin was rejected: " + reason
+
+
+def _settle_closed_folders(root):
+    """Before switching branches: DAW's uncommitted writes in `daw/tickets/`.
+
+    From the `pr` claim on DAW stops committing (C9), so a ticket closed after
+    its pull request leaves its folder modified in the working tree, and git
+    would refuse to switch branches over it. A closed ticket's record is the
+    journal's; its working copy goes back to what its branch holds. A ticket
+    that is not closed keeps its writes, and the switch stops with the reason.
+    None, or the reason.
+    """
+    if _git(root, "rev-parse", "--verify", "--quiet", "HEAD")[0] != 0:
+        return None                      # no commit yet: nothing of DAW's to set aside
+    code, out, err = _git(root, "diff", "--name-only", "HEAD", "--", daw_state.TICKETS + "/")
+    if code != 0:
+        return "git could not tell whether DAW's folder is clean: %s" % (err or code)
+    tickets = set()
+    for path in out.splitlines():
+        parts = path.strip().split("/")
+        if len(parts) >= 3 and "/".join(parts[:2]) == daw_state.TICKETS:
+            tickets.add(parts[2])
+    for ticket in sorted(tickets):
+        if not (daw_state.ticket_id_ok(ticket)
+                and (daw_state.closed_in_journal(root, ticket)
+                     or daw_state.closed_in_state(root, ticket))):
+            return ("ticket %s has state DAW wrote after its pull request opened, which is not "
+                    "committed and would be lost by leaving its branch. Resume and close it "
+                    "first." % ticket)
+        rel = "%s/%s/" % (daw_state.TICKETS, ticket)
+        code, _, err = _git(root, "checkout", "HEAD", "--", rel)
+        if code != 0:
+            return "git could not set aside %s's closed state: %s" % (ticket, err)
+    return None
+
+
+def _default_branch(root):
+    """(remote ref, local name) of the default branch, fetched; (None, None)."""
+    import ticket_worktree
+    ref = ticket_worktree._default_ref(root)
+    if ref is None:
+        _git(root, "fetch", "--quiet", "origin", timeout=180)
+        ref = ticket_worktree._default_ref(root)
+    if ref is None:
+        return None, None
+    name = ref.split("/", 1)[1]
+    _git(root, "fetch", "--quiet", "origin", name, timeout=180)
+    return ref, name
+
+
+def _open_branch(root, branch):
+    """Check out the ticket's branch: created from the fetched default when new.
+    None, or the reason."""
+    settled = _settle_closed_folders(root)
+    if settled:
+        return settled
+    if _git(root, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch)[0] == 0:
+        code, _, err = _git(root, "checkout", "--quiet", branch)
+        return None if code == 0 else "git could not check out %s: %s" % (branch, err)
+    ref, _ = _default_branch(root)
+    if ref is None:
+        return ("there is no origin/<default> to start %s from: add the remote `origin` and "
+                "fetch it, then run the transition again." % branch)
+    code, _, err = _git(root, "checkout", "--quiet", "--no-track", "-b", branch, ref)
+    return None if code == 0 else "git could not create %s from %s: %s" % (branch, ref, err)
+
+
+def _ticket_branch(root, ticket):
+    """The local branch that names `ticket`, or None."""
+    import daw_branch
+    code, out, _ = _git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+    if code != 0:
+        return None
+    names = [b for b in out.splitlines() if "/" in b and daw_branch.ticket_names_branch(ticket, b)]
+    return names[0] if len(names) == 1 else None
+
+
+def _commits(old_state, new_state):
+    """Does DAW commit this write? Not from the claim of the `pr` gate on, so its
+    bookkeeping never moves the head CI and the reviewers saw (C9)."""
+    held = lambda st: isinstance(st, dict) and (st.get("gates") or {}).get("pr") is True
+    return not (held(old_state) or held(new_state))
 
 
 def _load_validator():
@@ -107,8 +267,14 @@ def _load_validator():
 
 
 def _now_iso():
-    # Explicit Z suffix: datetime.isoformat() would give +00:00.
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # The clock lives in daw_receipt, where the journal's writers read it too,
+    # so a transition and a journal record are two readings of ONE clock.
+    return daw_receipt.now_iso()
+
+
+def _author():
+    """Who took the step, as the session's git identity says: recorded, not trusted."""
+    return daw_receipt.author()
 
 
 def _resumed_from(old_state, field):
@@ -149,12 +315,33 @@ def build_next_state(old_state, to_phase, action, gates, tier, clear_gates=(),
         # `autonomy` resets with the ticket, for the reason tier and gates do:
         # otherwise the next request inherits a decision to stop asking that
         # nobody made for it. The hook refuses an IDLE state that keeps it.
-        for key in ("ticket", "title", "tracker", "block", "discovery", "autonomy"):
+        # `what`, the method version the ticket was classified under, ends
+        # with the ticket too: the next one records its own when it leaves
+        # CLASSIFY.
+        for key in ("ticket", "title", "tracker", "block", "discovery", "autonomy", "what"):
             new_state[key] = None
+        # The recorded config ends with the ticket too (#100).
+        new_state["config"] = None
+        # …and so does its owner (#104): a pause and the closeout release it.
+        if new_state.get("owner") is not None:
+            new_state["owner"] = None
+        # …and why it waited (#109): closed or abandoned, it waits on nothing.
+        # A pause keeps it: setting a ticket aside answers nothing, so a
+        # pause and a resume is no way past a limit or a question.
+        _pause = isinstance(action, str) and action.strip().lower().split(":", 1)[0].strip() in (
+            "pause", "paused")
+        if new_state.get("parked") is not None and not _pause:
+            new_state["parked"] = None
         new_state["gates"] = {}
     else:
         if tier is not None:
             new_state["tier"] = tier
+        # The method version, recorded once, on the edge out of CLASSIFY: a
+        # new ticket's what is an OpenSpec change. A state with no `what` is a
+        # ticket classified before this field existed, and keeps the PRD path
+        # until its CLOSEOUT. The hook refuses it removed or changed later.
+        if from_phase == "CLASSIFY":
+            new_state["what"] = "openspec"
         if autonomy is not None:
             new_state["autonomy"] = autonomy
         # The ticket a gate is earned for. `--write` lands the state on disk with
@@ -220,7 +407,8 @@ def build_next_state(old_state, to_phase, action, gates, tier, clear_gates=(),
                   if isinstance(e, dict) and isinstance(e.get("timestamp"), str)), None)
     if _last and _stamp < _last:
         _stamp = _last
-    entry = {"timestamp": _stamp, "from": from_phase, "to": to_phase, "action": action}
+    entry = {"timestamp": _stamp, "from": from_phase, "to": to_phase, "action": action,
+             "by": _author()}
     # The tier the edge was taken under, stamped on the edge itself.
     #
     # Reaching IDLE wipes `tier` — that is what closing a ticket means. But the
@@ -271,12 +459,70 @@ def build_next_state(old_state, to_phase, action, gates, tier, clear_gates=(),
     run_auto = new_state.get("autonomy") or old_state.get("autonomy")
     if run_auto == "minimal":
         entry["autonomy"] = "minimal"
+    # A resume or a split child re-enters the work from IDLE, where `what` is
+    # null by definition: it gets back the method version of the run it picks
+    # up, read from that run's own pause, which is what the hook demands too.
+    _verb = (action or "").strip().lower().split(":", 1)[0].strip()
+    if (from_phase == "IDLE" and to_phase not in ("IDLE", "CLASSIFY")
+            and _verb in ("resume", "split")):
+        new_state["what"] = _load_validator().reentry_what(history, len(history), entry)
+    # …and the method version is stamped on the edge, for the reason the tier
+    # is: the pause that resets the header must still say which path it left.
+    run_what = new_state.get("what") or old_state.get("what")
+    if run_what:
+        entry["what"] = run_what
     history.append(entry)
     new_state["history"] = history
     return new_state
 
 
 _LOCK_FH = None      # held for the life of the process; released when it exits
+
+
+def _config_modules():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import daw_config
+    import daw_workspace
+    return daw_config, daw_workspace
+
+
+def config_for_edge(root, old_state, new_state):
+    """The state's `config` for this edge, or None when the edge records none.
+
+    Leaving CLASSIFY (to anything but IDLE) records the config now. Resuming a
+    paused ticket out of IDLE takes back the record it left CLASSIFY with, so a
+    pause does not trade it for the live files. Exits 2 with the reason and the
+    remedies when the config cannot be read.
+    """
+    from_phase = old_state.get("phase", "IDLE")
+    to_phase = new_state.get("phase", "IDLE")
+    ticket = new_state.get("ticket") or old_state.get("ticket")
+    if to_phase in ("IDLE", "FREE") or not ticket:
+        return None
+    daw_config, daw_workspace = _config_modules()
+    if from_phase == "IDLE" and to_phase != "CLASSIFY":
+        try:
+            with open(daw_config.record_path(root, ticket), encoding="utf-8") as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError, daw_config.Invalid):
+            return None
+        ws = rec.get("workspace") if isinstance(rec, dict) else None
+        if not isinstance(rec, dict) or not isinstance(rec.get("digest"), str):
+            return None
+        return {"workspace_sha": ws.get("sha") if isinstance(ws, dict) else None,
+                "digest": rec["digest"]}
+    if from_phase != "CLASSIFY":
+        return None
+    try:
+        return daw_config.record(root, ticket)
+    except daw_workspace.Unreachable as why:
+        print("daw-transition: the organization's config cannot be read, so %s does not leave "
+              "CLASSIFY and nothing was recorded: %s" % (ticket, why), file=sys.stderr)
+        sys.exit(2)
+    except daw_config.Invalid as why:
+        print("daw-transition: the config %s would use does not resolve, so it does not leave "
+              "CLASSIFY and nothing was recorded: %s" % (ticket, why), file=sys.stderr)
+        sys.exit(2)
 
 
 def _take_state_lock(state_path, vt):
@@ -291,14 +537,14 @@ def _take_state_lock(state_path, vt):
     file exists to make impossible.
 
     The lock lives under `.daw-sessions/`, which git already ignores and the
-    uninstaller already removes; a sidecar next to `.daw-state.json` would be an
+    uninstaller already removes; a sidecar next to the state file would be an
     untracked file in every repo instead. It is advisory and best-effort — a
     filesystem without flock gets a no-op, which is why `_emit` also refuses to
     write over a state that changed since it was read.
     """
     global _LOCK_FH
     try:
-        sess = os.path.join(os.path.dirname(os.path.abspath(state_path)), ".daw-sessions")
+        sess = os.path.join(daw_state.root_of(state_path), ".daw-sessions")
         os.makedirs(sess, exist_ok=True)
         _LOCK_FH = open(os.path.join(sess, "state.lock"), "a+", encoding="utf-8")
         vt._lock(_LOCK_FH)
@@ -306,7 +552,32 @@ def _take_state_lock(state_path, vt):
         _LOCK_FH = None
 
 
-def _status_box(state, vt, graph):
+def define_artifact(root, state):
+    """Where the ticket's what is, repo-relative, or None.
+
+    The OpenSpec change DEFINE wrote for the ticket. For a legacy ticket (no
+    `what` in its state) the PRD wins when there is one, as it does at the
+    gate. FIX's RCA and QUICK-FIX's brief are not a what and are not shown.
+    Never raises: a status line never breaks a write.
+    """
+    ticket = state.get("ticket")
+    if not ticket or (state.get("tier") or "") in ("FIX", "QUICK-FIX"):
+        return None
+    prd = "docs/daw/prd/prd-%s.md" % ticket
+    if state.get("what") is None and os.path.isfile(os.path.join(root, *prd.split("/"))):
+        return prd
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import daw_change
+        change = daw_change.find_change(root, ticket)
+    except Exception:
+        return None
+    return change + "/" if change else None
+
+
+def _status_box(state, vt, graph, root=None):
     """Where the run stands, printed by the tool that just moved it.
 
     The status line lived in prose — the orchestrator was to compose it after
@@ -345,15 +616,22 @@ def _status_box(state, vt, graph):
                  state.get("autonomy") or "assisted",
                  state.get("block") or "—"),
              "   gates earned: %s" % earned]
+    what = define_artifact(root, state) if root else None
+    if what:
+        lines.append("   what: %s" % what)
     if nxt:
         lines.append("   next: %s" % " · ".join(nxt))
     return "\n".join(lines)
 
 
-def _emit(args, state, seen=None, vt=None, graph=None):
+def _emit(args, state, seen=None, vt=None, graph=None, old_state=None):
     """Print the state, and land it when asked. One writer, so `--claim` and a
     transition cannot drift on atomicity."""
-    emitted = json.dumps(state, indent=2, ensure_ascii=False)
+    # Redacted like its journal copy, so history and journal stay equal (#111).
+    emitted = daw_worker.scrub(json.dumps(state, indent=2, ensure_ascii=False))
+    root = daw_state.root_of(args.state)
+    kind, _ = daw_state.kind_of(args.state)
+    dest, after = _destination(args, root, kind, old_state or {}, state)
     if args.write:
         # Compare-and-write. The lock above serialises the ordinary case; this
         # answers the case where there is no lock to take — an NFS mount, a
@@ -369,29 +647,72 @@ def _emit(args, state, seen=None, vt=None, graph=None):
             if current.strip() != (seen or "").strip():
                 print("daw-transition: the state changed on disk while this transition was being "
                       "built, so writing it would drop whatever landed in between. Nothing was "
-                      "written. Re-read .daw-state.json and run the helper again.", file=sys.stderr)
+                      "written. Re-read %s and run the helper again."
+                      % daw_state.display(args.state), file=sys.stderr)
                 sys.exit(2)
+        # Before anything is written: a commit that would need a signing prompt
+        # nobody can answer stops the transition here, with git's reason (C8).
+        if after is not None:
+            blocked = signing_blocked(root)
+            if blocked:
+                print("daw-transition: nothing was written: " + blocked, file=sys.stderr)
+                sys.exit(2)
+            reason = after("prepare")
+            if reason:
+                print("daw-transition: nothing was written: " + reason, file=sys.stderr)
+                sys.exit(2)
+        try:
+            with open(dest, encoding="utf-8") as fh:
+                previous = fh.read()
+        except OSError:
+            previous = None
+        os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
         # Atomic on purpose: the state is read by hooks between any two shell
         # commands, and a half-written file reads as corruption. The temp name
         # carries the pid because two writers sharing one `.tmp` can splice their
         # halves into a single file that parses and says something neither wrote.
-        tmp = "%s.%d.tmp" % (args.state, os.getpid())
+        tmp = "%s.%d.tmp" % (dest, os.getpid())
         try:
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(emitted + "\n")
-            os.replace(tmp, args.state)
+            os.replace(tmp, dest)
         except OSError:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
             raise
+        # A ticket's proof rides along in the commit of the step that earned
+        # it (#103): the transition goes into the ticket's journal (and its
+        # local mirror), `history.md` is rendered from it, and the evidence
+        # this edge's gates accepted is copied into the folder. Undone with
+        # the state when the commit is refused.
+        undo = None
+        if vt is not None and daw_state.kind_of(dest)[0] == "ticket":
+            undo = _record_proof(root, dest, vt, old_state or {}, state)
+        if after is not None:
+            reason = after("commit")
+            if reason:
+                # The commit failed (a repository hook refused it, say): the
+                # state goes back to what it was, and the reason is named.
+                if undo is not None:
+                    undo()
+                _restore(dest, previous)
+                print("daw-transition: the state was not changed, because DAW's commit of its "
+                      "folder did not land: %s" % reason, file=sys.stderr)
+                sys.exit(2)
+            after("done")
+        _clear_parked_row(root, old_state or {}, state)
     print(emitted)
     if args.write and vt is not None:
         # On stderr, like every note here: stdout is the state, and the box is
         # for whoever is reading the run — printed by the tool so it exists on
         # every harness, whatever the model does with its prose.
-        print(_status_box(state, vt, graph), file=sys.stderr)
+        print(_status_box(state, vt, graph, root), file=sys.stderr)
+    if not args.write and kind != "legacy":
+        print("daw-transition: PREVIEW — nothing was written. A ticket's state is written by "
+              "this helper alone: run the same command again with --write.", file=sys.stderr)
+        return
     if not args.write:
         # The helper PRINTS by design: the state has to land through a `Write`,
         # because that is the door PreToolUse guards. What it did not do was say
@@ -409,14 +730,285 @@ def _emit(args, state, seen=None, vt=None, graph=None):
         # output it governs, which is the only place a rule is certain to be
         # read.
         print("daw-transition: PREVIEW — nothing was written. The JSON above is the state to "
-              "write; the write itself goes through a `Write` of .daw-state.json on purpose, "
+              "write; the write itself goes through a `Write` of the legacy state file on purpose, "
               "because that is the door PreToolUse guards. It has NOT been written yet: copy "
               "the JSON into that Write. A shell redirect (`>`, tee, sed -i) bypasses the guard "
               "and is refused.", file=sys.stderr)
 
 
+def _clear_parked_row(root, old_state, new_state):
+    """An edge that clears `parked` without `daw unpark` (an abandon, #109)
+    clears the ticket record's row too, best effort: a dead ticket's row must
+    not say it waits on a person. A notice, never a failed transition."""
+    if not isinstance(old_state.get("parked"), dict) or new_state.get("parked") is not None:
+        return
+    ticket = old_state.get("ticket")
+    if not daw_state.ticket_id_ok(ticket):
+        return
+    try:
+        import daw_tickets
+        said = daw_tickets.set_parked(root, ticket, None, None)
+    except Exception as exc:                  # noqa: BLE001 — bookkeeping
+        said = "the ticket record's row was not updated (%s)" % exc
+    if said:
+        print("daw-transition: %s" % said, file=sys.stderr)
+
+
+def _snapshot(paths):
+    """What each file held, so a refused commit can put it back."""
+    out = {}
+    for path in paths:
+        try:
+            with open(path, "rb") as fh:
+                out[path] = fh.read()
+        except OSError:
+            out[path] = None
+    return out
+
+
+def _put_back(saved):
+    for path, data in saved.items():
+        try:
+            if data is None:
+                if os.path.lexists(path):
+                    os.unlink(path)
+            else:
+                with open(path, "wb") as fh:
+                    fh.write(data)
+        except OSError:
+            pass
+
+
+# The drafts the agent writes in `.daw-work/` that a gate reads, copied byte
+# for byte into the ticket's `evidence/` by the move whose gate read them
+# (#103, B1): later checks, and a clone, read the copy. The agent never writes
+# the folder; DAW does, here. Each name is copied only on the move that used
+# it, so a draft left in `.daw-work/` is not re-copied at every later step.
+# The go-back proposal is not copied: its gate is about this session's turn
+# (its seal lives in `.daw-sessions/`), and no gate would read the copy.
+def _evidence_for_edge(root, vt, old_state, new_state):
+    old_h = old_state.get("history") or []
+    new_h = new_state.get("history") or []
+    fresh = [e for e in new_h[len(old_h):] if isinstance(e, dict)]
+    ticket = new_state.get("ticket") or old_state.get("ticket")
+    work = os.path.join(root, ".daw-work")
+    names = []
+    for entry in fresh:
+        if entry.get("from") == "CLASSIFY":
+            names.append("context-check-%s.md" % ticket)
+            if entry.get("to") == "DEFINE":
+                # The one edge `impact_receipt_missing` reads the verdict on.
+                names.append("impact-%s.md" % ticket)
+    # Moving the block marker inside CODE spends the finished block's reviews
+    # (`block_review_missing`): `--block N/M` is an in-phase update, with no
+    # history entry, and the file is named by the block number alone.
+    if old_state.get("phase") == new_state.get("phase"):
+        finished = vt.finished_block(old_state.get("block"), new_state.get("block"))
+        if finished is not None:
+            names.append("review-block-%s.md" % finished)
+    return [n for n in dict.fromkeys(names) if os.path.isfile(os.path.join(work, n))]
+
+
+def _digest_of_file(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return daw_receipt.digest_of(fh.read())
+    except (OSError, UnicodeDecodeError):
+        return "unreadable"
+
+
+def _record_proof(root, dest, vt, old_state, new_state):
+    """Journal the step, render `history.md` and copy the edge's evidence into
+    the ticket's folder. Returns the undo for a refused commit."""
+    ticket = daw_state.kind_of(dest)[1]
+    evidence = daw_state.evidence_dir(root, ticket)
+    names = _evidence_for_edge(root, vt, old_state, new_state)
+    names_and_receipts = names + ["impact-validated-%s" % _digest_of_file(
+        os.path.join(root, ".daw-work", n)) for n in names if n.startswith("impact-")]
+    saved = _snapshot([daw_state.ticket_journal_path(root, ticket),
+                       daw_state.journal_path(root),
+                       daw_state.history_path(root, ticket)]
+                      + [os.path.join(evidence, n) for n in names_and_receipts])
+    copied = []
+    for name in names:
+        src = os.path.join(root, ".daw-work", name)
+        try:
+            with open(src, "rb") as fh:
+                data = daw_worker.redact_bytes(fh.read())[0]
+            os.makedirs(evidence, exist_ok=True)
+            with open(os.path.join(evidence, name), "wb") as fh:
+                fh.write(data)
+        except OSError:
+            continue
+        copied.append({"record": "evidence", "name": name, "ticket": ticket,
+                       "digest": hashlib.sha256(data).hexdigest()[:12]})
+        if name.startswith("impact-"):
+            # …and the receipt its validation earned, written in CLASSIFY,
+            # where nothing had a folder yet: DAW puts it beside the verdict.
+            receipt = "impact-validated-%s" % _digest_of_file(src)
+            held = os.path.join(daw_state.receipts_dir(root, None), receipt)
+            if os.path.isfile(held):
+                shutil.copyfile(held, os.path.join(evidence, receipt))
+    vt.record_journal(dest)
+    if copied:
+        vt._journal_append(dest, copied)
+    return lambda: _put_back(saved)
+
+
+def _drop_unborn_folder(root, ticket):
+    """A ticket's folder whose `state.json` never landed: the edge out of
+    CLASSIFY was refused after its config was recorded. Nothing of it stays."""
+    if not os.path.exists(daw_state.ticket_path(root, ticket)):
+        shutil.rmtree(daw_state.ticket_dir(root, ticket), ignore_errors=True)
+        for empty in (os.path.join(root, *daw_state.TICKETS.split("/")),
+                      os.path.join(root, daw_state.TICKETS.split("/")[0])):
+            try:
+                os.rmdir(empty)          # only when nothing else is in it
+            except OSError:
+                break
+
+
+def _restore(path, previous):
+    try:
+        if previous is None:
+            os.unlink(path)
+            try:
+                os.rmdir(os.path.dirname(path))
+            except OSError:
+                pass
+        else:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(previous)
+    except OSError:
+        pass
+
+
+def _destination(args, root, kind, old_state, new_state):
+    """(path to write, step callback or None) for this write (#102).
+
+    A legacy state is written where it is, with no git. The CLASSIFY file is
+    written in place until the edge that leaves CLASSIFY, which opens the
+    ticket's branch, writes `daw/tickets/<ID>/state.json` there, removes the
+    CLASSIFY file and commits. A ticket's file is written and committed, until
+    the `pr` gate is claimed. The callback is called with "prepare" (before any
+    write; returns a reason to stop), "commit" (after the write; returns a
+    reason to restore) and "done".
+    """
+    if kind == "legacy":
+        return args.state, None
+    frm = old_state.get("phase", "IDLE")
+    to = new_state.get("phase", "IDLE")
+    if kind == "classify":
+        if to in ("IDLE", "CLASSIFY") or frm != "CLASSIFY":
+            if to == "IDLE":
+                # Walking away from CLASSIFY: no ticket, no branch, no file.
+                return args.state, lambda step: _drop_classify(args.state) if step == "done" else None
+            return args.state, None
+        ticket = new_state.get("ticket")
+        branch = daw_state.branch_name(new_state.get("tier"), ticket, args.branch_name)
+
+        def leave(step):
+            if step == "prepare":
+                return _open_branch(root, branch)
+            if step == "commit":
+                return _commit_and_push(root, ticket, frm, to)
+            _drop_classify(args.state)
+            return None
+        return daw_state.ticket_path(root, ticket), leave
+    ticket = daw_state.kind_of(args.state)[1]
+    # Reaching IDLE releases the ticket (#104): `owner` is null in the state it
+    # writes, the heartbeat stops and its ref goes from origin.
+    releasing = to == "IDLE" and bool(old_state.get("owner"))
+    if not _commits(old_state, new_state):
+        if to == "IDLE" and daw_lease.owner_at(root, "HEAD", ticket):
+            # The one commit after the `pr` claim (#104, C1): the committed
+            # state with `owner` null, nothing else.
+            def release(step):
+                if step == "commit":
+                    return daw_lease.release_committed(root, ticket)
+                if step == "done":
+                    _end_heartbeat(root, ticket)
+                return None
+            return args.state, release
+        return args.state, None
+    verb = str(new_state.get("history", [{}])[-1].get("action") or "").strip().lower()
+    pausing = to == "IDLE" and verb.split(":", 1)[0].strip() in ("pause", "paused")
+
+    def record(step):
+        if step == "commit":
+            return _commit_and_push(root, ticket, frm, to)
+        if step == "done" and releasing:
+            _end_heartbeat(root, ticket)
+        if step == "done" and pausing:
+            # The state stays on the branch; the checkout goes back to the default.
+            _, name = _default_branch(root)
+            if name:
+                code, _, err = _git(root, "checkout", "--quiet", name)
+                if code != 0:
+                    print("daw-transition: the pause is committed on its branch, and the "
+                          "checkout stays there: %s" % err, file=sys.stderr)
+        return None
+    return args.state, record
+
+
+def _end_heartbeat(root, ticket):
+    why = daw_lease.end(root, ticket)
+    if why:
+        print("daw-transition: %s is released, but %s." % (ticket, why), file=sys.stderr)
+
+
+def _resume_checkout(args):
+    """`--resume <ID>`: back on the paused ticket's branch, whose committed state
+    the resume entry is appended to (C6)."""
+    root = daw_state.find_root()
+    if not root:
+        _default_state()
+    if not daw_state.ticket_id_ok(args.resume):
+        print("daw-transition: %r is not a ticket ID." % args.resume, file=sys.stderr)
+        sys.exit(2)
+    if daw_state.branch_ticket(root) != args.resume:
+        branch = _ticket_branch(root, args.resume)
+        if branch is None:
+            print("daw-transition: no single local branch names %s, so there is nothing to "
+                  "resume here." % args.resume, file=sys.stderr)
+            sys.exit(2)
+        code, _, err = _git(root, "checkout", "--quiet", branch)
+        if code != 0:
+            print("daw-transition: git could not check out %s: %s" % (branch, err),
+                  file=sys.stderr)
+            sys.exit(2)
+    path = daw_state.ticket_path(root, args.resume)
+    if not os.path.isfile(path):
+        print("daw-transition: %s has no state on its branch." % args.resume, file=sys.stderr)
+        sys.exit(2)
+    args.state = path
+
+
+def _pre_pause_header(root, ticket):
+    """The ticket's state as its branch last committed it outside IDLE: what the
+    pause set aside. {} when git has no such version."""
+    rel = "%s/%s/%s" % (daw_state.TICKETS, ticket, daw_state.STATE_FILE)
+    code, out, _ = _git(root, "log", "--format=%H", "--", rel)
+    for sha in (out.splitlines() if code == 0 else []):
+        code, text, _ = _git(root, "show", "%s:%s" % (sha, rel))
+        try:
+            data = json.loads(text) if code == 0 else None
+        except ValueError:
+            continue
+        if isinstance(data, dict) and data.get("phase", "IDLE") != "IDLE":
+            return data
+    return {}
+
+
+def _drop_classify(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 def main():
-    ap = argparse.ArgumentParser(description="Emit the next .daw-state.json for an FSM transition.")
+    ap = argparse.ArgumentParser(description="Emit (and with --write, land) the next state for an FSM transition.")
     ap.add_argument("--to", default=None, help="Destination phase (CLASSIFY, DEFINE, PLAN, CODE, VERIFY, CLOSEOUT, IDLE, DISCOVERY). Omit only with --claim.")
     ap.add_argument("--action", default=None, help="Description of the transition, for the history entry.")
     ap.add_argument("--claim", action="append", default=[],
@@ -455,14 +1047,25 @@ def main():
     # --set was removed (free text through shell args broke the quoting). It is
     # kept registered and hidden only so we can return an actionable message.
     ap.add_argument("--set", dest="sets", action="append", default=[], help=argparse.SUPPRESS)
-    ap.add_argument("--state", default=None, help="Path of .daw-state.json (autodetected if omitted).")
+    ap.add_argument("--state", default=None,
+                    help="Path of the state (found by daw_state.resolve if omitted).")
+    ap.add_argument("--branch-name", dest="branch_name", default=None,
+                    help="The short name of the ticket's branch, 2-4 kebab-case words: required "
+                         "on the edge that leaves CLASSIFY, which creates "
+                         "<prefix>/<ID>-<short-name> from origin/<default>.")
+    ap.add_argument("--resume", default=None, metavar="ID",
+                    help="Check out the paused ticket's branch and append the `resume:` entry to "
+                         "the state committed there (the phase it was paused in).")
     ap.add_argument("--graph", default=_DEFAULT_GRAPH, help="Path of transition-graph.json.")
     ap.add_argument("--write", action="store_true",
                     help="Write the validated state to --state atomically (temp file + rename) "
                          "instead of only printing it. Shell redirection onto the state file "
                          "truncates it BEFORE this script can read it — measured live — so "
-                         "never `> .daw-state.json`; use this flag.")
+                         "never redirect onto the state; use this flag.")
     args = ap.parse_args()
+    explicit_state = args.state is not None
+    if args.resume is not None:
+        _resume_checkout(args)
     if args.state is None:
         args.state = _default_state()
 
@@ -509,6 +1112,52 @@ def main():
         print("daw-transition: %s" % exc, file=sys.stderr)
         sys.exit(2)
     graph = vt._load_graph(args.graph)  # exits 2 with a message if the graph will not load
+    _kind = daw_state.kind_of(args.state)[0]
+    if (_kind == "ticket" and args.resume is None and args.to == "CLASSIFY"
+            and old_state.get("phase", "IDLE") == "IDLE"):
+        # A new ticket from a paused ticket's branch: it starts in the CLASSIFY
+        # file, never in the paused ticket's folder.
+        args.state = daw_state.classify_path(daw_state.root_of(args.state))
+        _kind = "classify"
+        try:
+            old_text, old_state = vt._read_state_or_refuse(args.state)
+        except vt.Block as exc:
+            print("daw-transition: %s" % exc, file=sys.stderr)
+            sys.exit(2)
+    if args.resume is not None:
+        if old_state.get("phase", "IDLE") != "IDLE":
+            print("daw-transition: %s is not paused: its state is in %s."
+                  % (args.resume, old_state.get("phase")), file=sys.stderr)
+            sys.exit(2)
+        _at = vt._paused_at(old_state.get("history") or [], len(old_state.get("history") or []),
+                            args.resume)
+        if not _at:
+            print("daw-transition: %s has no pause to resume." % args.resume, file=sys.stderr)
+            sys.exit(2)
+        args.to = args.to or _at
+        args.action = args.action or "resume: %s" % args.resume
+        args.ticket = args.ticket or args.resume
+
+    # A run (#110) moves only its own ticket, and only out of its own phase;
+    # outside a run this asks nothing.
+    _phase = old_state.get("phase", "IDLE")
+    _scope = (daw_state.run_scope_reason(
+        daw_state.root_of(args.state),
+        transition=(old_state.get("ticket") or args.ticket, _phase, args.to))
+        if args.to else daw_state.run_scope_reason(daw_state.root_of(args.state), phase=_phase))
+    if _scope:
+        print("daw-transition: " + _scope, file=sys.stderr)
+        sys.exit(2)
+
+    # A legacy ticket still open in this checkout keeps it (C7): a new ticket
+    # starts only once it closes.
+    if (args.to == "CLASSIFY" and not explicit_state
+            and daw_state.resolve(daw_state.root_of(args.state))[0] == "legacy"):
+        print("daw-transition: a ticket opened before DAW kept state on branches is still open "
+              "here, in the legacy state file, and it keeps it until it closes "
+              "(docs/LEGACY-STATE.md). Finish or pause it before starting a new ticket.",
+              file=sys.stderr)
+        sys.exit(2)
 
     if args.claim:
         if args.to or args.action:
@@ -524,7 +1173,7 @@ def main():
         if block_given:
             if args.write:
                 _reason = vt.block_review_missing(
-                    os.path.dirname(os.path.abspath(args.state)),
+                    daw_state.root_of(args.state),
                     old_state.get("block"), block_val)
                 if _reason:
                     print("daw-transition: " + _reason, file=sys.stderr)
@@ -547,14 +1196,15 @@ def main():
         if last_ts and stamp < last_ts:
             stamp = last_ts
         event = {"timestamp": stamp, "from": phase, "to": phase,
-                 "action": "claim: " + ", ".join(sorted(set(args.claim)))}
+                 "action": "claim: " + ", ".join(sorted(set(args.claim))),
+                 "by": _author()}
         if old_state.get("tier"):
             event["tier"] = old_state["tier"]
         if old_state.get("ticket"):
             event["ticket"] = old_state["ticket"]
         hist.append(event)
         claimed["history"] = hist
-        reason = vt.gate_evidence_missing(os.path.dirname(os.path.abspath(args.state)),
+        reason = vt.gate_evidence_missing(daw_state.root_of(args.state),
                                           claimed, args.claim)
         if reason:
             print("daw-transition: " + reason, file=sys.stderr)
@@ -564,7 +1214,7 @@ def main():
         except vt.Block as exc:
             print("daw-transition: %s" % exc, file=sys.stderr)
             sys.exit(2)
-        _emit(args, claimed, seen=old_text, vt=vt, graph=graph)
+        _emit(args, claimed, seen=old_text, vt=vt, graph=graph, old_state=old_state)
         return
 
     if block_given and not args.to:
@@ -580,7 +1230,7 @@ def main():
             # reviews on disk — the same check the hook runs on a hand-written
             # state, at the entry the measured runs actually use.
             _reason = vt.block_review_missing(
-                os.path.dirname(os.path.abspath(args.state)),
+                daw_state.root_of(args.state),
                 old_state.get("block"), block_val)
             if _reason:
                 print("daw-transition: " + _reason, file=sys.stderr)
@@ -591,7 +1241,7 @@ def main():
         except vt.Block as exc:
             print("daw-transition: %s" % exc, file=sys.stderr)
             sys.exit(2)
-        _emit(args, updated, seen=old_text, vt=vt, graph=graph)
+        _emit(args, updated, seen=old_text, vt=vt, graph=graph, old_state=old_state)
         return
 
     if not args.to or not args.action:
@@ -635,6 +1285,48 @@ def main():
                   % (paused, paused), file=sys.stderr)
             sys.exit(2)
 
+    # Leaving CLASSIFY opens the ticket's branch and folder (#102): it needs the
+    # ID and the branch's short name, and the history CLASSIFY kept moves into
+    # the ticket's file stamped with the ticket it belongs to.
+    if (_kind == "classify" and old_state.get("phase") == "CLASSIFY"
+            and args.to not in ("IDLE", "CLASSIFY")):
+        _tid = args.ticket or old_state.get("ticket")
+        if not daw_state.ticket_id_ok(_tid):
+            print("daw-transition: leaving CLASSIFY opens the ticket's branch and its folder "
+                  "daw/tickets/<ID>/, so it needs --ticket <ID> (letters, digits, dots, dashes, "
+                  "underscores).", file=sys.stderr)
+            sys.exit(2)
+        if not daw_state.short_name_ok(args.branch_name):
+            print("daw-transition: leaving CLASSIFY creates the branch <prefix>/%s-<short-name>, "
+                  "so it needs --branch-name <short-name>: 2 to 4 kebab-case words, e.g. "
+                  "--branch-name product-catalog." % _tid, file=sys.stderr)
+            sys.exit(2)
+        # The ID is a ticket born in the registry (#106): `daw new` wrote its
+        # record on `daw/tickets`. Fetched here, once, so the hook's offline
+        # check reads what the remote holds; an unreachable remote leaves the
+        # last fetch to answer, and says so.
+        if args.to != "FREE" and (args.tier or old_state.get("tier")) != "FREE":
+            _root = daw_state.root_of(args.state)
+            import daw_tickets
+            _fetched = None
+            try:
+                daw_tickets.fetch(_root)
+            except daw_tickets.Failed as _why:
+                _fetched = str(_why)
+            _probe = dict(old_state, history=list(old_state.get("history") or []))
+            _leaving = dict(_probe, ticket=_tid, tier=args.tier or old_state.get("tier"),
+                            history=_probe["history"] + [{"from": "CLASSIFY", "to": args.to}])
+            _reason = vt._check_ticket_registered(_root, _probe, _leaving)
+            if _reason:
+                print("daw-transition: %s%s" % (
+                    _reason, (" The registry could not be fetched: %s." % _fetched)
+                    if _fetched else ""), file=sys.stderr)
+                sys.exit(2)
+        old_state = json.loads(json.dumps(old_state))
+        for _e in old_state.get("history") or []:
+            if isinstance(_e, dict) and not _e.get("ticket"):
+                _e["ticket"] = _tid
+
     # The edge decides what it gives up, and the graph is where that is written.
     _edges = vt._effective_edges(graph, args.tier or old_state.get("tier"))
     _cfg = _edges.get("%s->%s" % (old_state.get("phase", "IDLE"), args.to)) or {}
@@ -643,6 +1335,42 @@ def main():
                                  args.clear_gates, autonomy=args.autonomy, edge_clears=_clears,
                                  ticket=args.ticket, title=args.title,
                                  tracker=args.tracker)
+
+    # A parked ticket waits (#109): said first, before any gate asks for its
+    # evidence, because no evidence moves it. `validate()` below refuses the
+    # same edge with the same words; this only says it before the rest.
+    try:
+        vt._check_not_parked(old_state, new_state,
+                             (new_state.get("history") or [])[len(old_state.get("history") or []):],
+                             graph)
+    except vt.Block as exc:
+        print("daw-transition: %s" % exc, file=sys.stderr)
+        sys.exit(2)
+
+    # A resume takes back what the ticket held when it was paused: the header
+    # its branch committed last in the phase it was paused in (C6).
+    if args.resume is not None:
+        _held = _pre_pause_header(daw_state.root_of(args.state), args.resume)
+        for _key in ("gates", "block", "autonomy", "title", "tracker", "discovery"):
+            if _key in _held:
+                new_state[_key] = _held[_key]
+
+    # The config this ticket will use, read once, when it leaves CLASSIFY
+    # (#100): the workspace's file from the forge or a sibling clone, recorded
+    # in `.daw-sessions/` and named by the state's `config`. Only this helper
+    # reads the network; the hook verifies the record. Fail closed: a workspace
+    # that cannot be read, or files that do not resolve, refuse the edge and
+    # write no record.
+    _cfg_root = daw_state.root_of(args.state)
+    _cfg_ticket = new_state.get("ticket") or old_state.get("ticket")
+    if (old_state.get("phase") == "CLASSIFY" and daw_state.ticket_id_ok(_cfg_ticket)
+            and not os.path.exists(daw_state.ticket_dir(_cfg_root, _cfg_ticket))):
+        # The record is the folder's first file (#103), written before the
+        # edge is judged: an edge refused after it leaves no folder behind.
+        atexit.register(_drop_unborn_folder, _cfg_root, _cfg_ticket)
+    _rec = config_for_edge(_cfg_root, old_state, new_state)
+    if _rec is not None:
+        new_state["config"] = _rec
 
     # A gate that rests on evidence is asked for it here too — the same function
     # the hook calls, never a second copy. This helper used to hold the only
@@ -662,7 +1390,7 @@ def main():
     # first; the helper the method actually tells the model to run had not.
     _owed = sorted(set(list(args.gate or []) + list(_cfg.get("gates") or [])))
     reason = vt.gate_evidence_missing(
-        os.path.dirname(os.path.abspath(args.state)),
+        daw_state.root_of(args.state),
         {**new_state, "ticket": new_state.get("ticket") or old_state.get("ticket")},
         _owed)
     if reason:
@@ -675,7 +1403,7 @@ def main():
         # — a gate only the unused path enforces is decoration. The context
         # check and the decisions record ride the same reasoning: they are
         # edge gates, and the edges land here.
-        _root = os.path.dirname(os.path.abspath(args.state))
+        _root = daw_state.root_of(args.state)
         _reason = vt.goback_gate(_root, old_state, new_state, graph)
         if _reason:
             print("daw-transition: " + _reason, file=sys.stderr)
@@ -684,6 +1412,7 @@ def main():
                    or vt.impact_receipt_missing(_root, old_state, new_state)
                    or vt.decisions_record_missing(_root, old_state, new_state)
                    or vt.family_split_pause_missing(_root, old_state, new_state))
+        _reason = _reason or vt.config_record_missing(_root, old_state, new_state)
         if _reason:
             print("daw-transition: " + _reason, file=sys.stderr)
             sys.exit(2)
@@ -786,7 +1515,7 @@ def main():
         print(f"daw-transition: illegal transition, nothing emitted: {joined}", file=sys.stderr)
         sys.exit(2)
 
-    _emit(args, new_state, seen=old_text, vt=vt, graph=graph)
+    _emit(args, new_state, seen=old_text, vt=vt, graph=graph, old_state=old_state)
 
 
 if __name__ == "__main__":

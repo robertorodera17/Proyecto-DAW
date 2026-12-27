@@ -1,13 +1,13 @@
 ---
 applyTo: '**'
-version: 2.13.0
+version: 2.18.0
 ---
 
 # Phase 1: DEFINE (Requirements Definition)
 
 **Goal:** make sure the requirements are documented before planning.
 
-Read `.daw-state.json.tier` to determine your behavior.
+Read the state's `tier` to determine your behavior.
 
 ---
 
@@ -72,6 +72,12 @@ to** — and it will surface in CODE, when changing it is expensive.
    which of the two wins?" Silently picking one is the worst option available.
 6. **Stop when it is enough.** Socratic does not mean interrogating. The moment you can write ACs
    that are binary and testable, stop asking and write the PRD.
+7. **A question that waits on a person is recorded through DAW.** When the open question has to
+   wait for someone (the user is away, or the run has no one to ask), park the ticket with it:
+   `python3 .daw/scripts/daw.py park <ID> --question "<the question>"`. That writes `parked` in the
+   ticket's state, pushes it, and refuses every forward transition until
+   `daw.py unpark <ID> --answer "<the answer>"` journals the answer; the next session reads it at
+   its start. Interactive or headless, the stop is the same one (#109).
 
 Two signals that you skipped this protocol: the PRD came out on the first try with no back and
 forth, or `daw-validate-prd` returns FAILs about ambiguity. Both mean you were writing what you
@@ -155,11 +161,30 @@ encapsulates the template, naming, file location, `PRD loops` handling and outpu
 > confirm it and I move to PLAN."* Wanting speed is a good reason to be brief. It is not a reason to
 > answer on their behalf.
 
-### PRD Template
+### The what is an OpenSpec change
 
-The canonical template is defined by the `daw-create-prd` skill. **It is not duplicated here**, to
-avoid drift between sources. The file path is `docs/daw/prd/prd-{ticket}.md` (defined in
-`.daw/rules/branches.instructions.md`).
+A FEATURE's what is an OpenSpec change, `openspec/changes/{ticket-lowercase}-{short-name}/`: `proposal.md` (Why, Goals, What
+Changes, Out of Scope, Dependencies, Risks and Mitigations, Impact) and
+`specs/{capability}/spec.md`, where every FR and NFR is a `### Requirement:` and every AC a
+`#### Scenario:` under it. **No `tasks.md`**: the how is DAW's spec, written in PLAN.
+
+Everything above holds with the change in the PRD's place: the Socratic protocol, `daw-create-prd`
+as the only writer (its change templates), `daw-validate-prd` on the change's folder (the same rule
+IDs, mapped onto the change in `.daw/rules/validation-rules.instructions.md` §1), the report at
+`openspec/changes/{name}/proposal.validation.md`, Scope Control, and the user's approval. The receipt
+seals every file of the change: **an edit to any of them after the approval drops the `define`
+gate** until the change is validated and approved again. One folder per ticket: two folders that
+start with `{ticket-lowercase}-` are refused, never picked.
+
+The ticket's state records this when it leaves CLASSIFY (`what: openspec`), and for such a ticket
+the change is the only what: a PRD beside it opens nothing, and the `define` gate refuses it with
+the way to write the change. A ticket whose state has no `what` was classified before 0.58.0: it
+keeps its PRD, `docs/daw/prd/prd-{ticket}.md`, until its CLOSEOUT, with the rules and validators it
+had (its template is in `.daw/LEGACY-PRD.md`), and there a PRD on disk wins over a change beside it.
+The templates are `daw-create-prd`'s. **They are not duplicated here**, to avoid drift between
+sources. FIX, QUICK-FIX, DISCOVERY and FREE, and
+the split and multirepo indexes, are unchanged (each sub-ticket of a split writes its own change).
+`openspec archive` after the merge stays the user's step.
 
 ---
 
@@ -398,7 +423,31 @@ repo is the family's **workspace** and the DEFINE artifact is a **multirepo inde
 ACs. The children are not sub-tickets of this repo — they are ordinary tickets each run IN its own
 repository, by whoever stands there, with the full pipeline of that repo's tier.
 
-The index (`docs/daw/prd/prd-{TICKET}.md`):
+**A ticket born in the registry (`daw new`) is split in its ticket record, and writes no index
+file** (#107, docs/TICKET-RECORDS.md). Show the split (each repository as its slug, `owner/repo`
+on GitHub or `org/project/repo` on Azure DevOps, in order, with what each depends on), and on
+approval write it:
+
+```bash
+python3 .daw/scripts/daw.py split <TICKET> --part owner/api --part owner/web:owner/api
+```
+
+One `--part <slug>[:<dep>,<dep>]` per repository, in their order: the first is `active`, the
+others `pending`. The record's one checker refuses a name that is not a slug, a dependency on no
+other row and a cycle, and the split is written once: it is refused when the record is already
+split. Then **pause the parent** (`pause: multirepo split into <repos>`): with no index file, the
+pause takes the record's parts as its proof. From then on a part's status changes with
+`python3 .daw/scripts/daw.py part <TICKET> <repo> --status <s>` (`pending`, `active`,
+`dropped: <why>`, or `done`, which it writes only once the forge names a merged pull request of
+that repository whose branch names the ticket; a done part never goes back), and
+`/daw-family-status` reads the record. `daw verify` asks the forge again for every `done` part
+(`V6-family`).
+
+**Legacy: an initiative opened before the record held its parts** keeps its index and today's flow
+until it closes, as below: `daw part` on such a ticket writes nothing and names the
+`family_index_pr.py update-row` command to run instead.
+
+The legacy index (`docs/daw/prd/prd-{TICKET}.md`):
 
 ```markdown
 # Parent PRD: [Initiative title]
@@ -512,7 +561,7 @@ Then rename the branch to `feat/{TICKET}a-short-name` (or create it and discard 
 > ticket: its history entries are stamped with the parent, and a header naming the sub-ticket
 > makes every one of them unattributable. The pre-write hook refuses it and names this path.
 >
-> It used to say "update `.daw-state.json`: `ticket` → `{TICKET}a`", and that instruction is what
+> It used to say "update `daw/tickets/<ID>/state.json`: `ticket` → `{TICKET}a`", and that instruction is what
 > produced the worst failure this method has had. The write was accepted at the time and condemned
 > a moment later by the post-write net, on every subsequent tool call, with no legal way back — the
 > header could not return without a history entry, and the entry it needed was not an edge in the
@@ -606,7 +655,7 @@ Wait for the user's explicit confirmation.
 1. **Commit this phase's artifacts** with `Skill(skill="daw-commit")`: the PRD, and the RCA if the
    tier is FIX. Documentation commit — `📝 docs`, never source code. Thinking that is not committed
    is thinking that gets lost the day the ticket is abandoned or the branch is deleted.
-2. Update `.daw-state.json`:
+2. Update `daw/tickets/<ID>/state.json`:
    - `phase` → `"PLAN"`
    - Add `"define": true` to `gates`
    - Add an entry to `history`: transition DEFINE → PLAN, **stamped with `ticket` and `tier`** (see `.daw/rules/state.instructions.md`)

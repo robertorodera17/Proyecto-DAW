@@ -1,15 +1,73 @@
 ---
 applyTo: '**'
-version: 2.7.0
+version: 2.12.0
 ---
 
-# State — Schema and Management of `.daw-state.json`
+# State — Schema and Management of `daw/tickets/<ID>/state.json`
 
 > **This file is loaded ALWAYS, regardless of the phase.**
 
 ---
 
-## `.daw-state.json` Schema
+## Where the state is
+
+A ticket's state lives **on its branch**, in `daw/tickets/<ID>/state.json`, and DAW commits it.
+`.daw/scripts/daw_state.py` is the one resolver every script and hook asks; it answers, in order:
+
+| The checkout | The state |
+|--------------|-----------|
+| A ticket opened before this layout is still open | the legacy file at the root, with the rules it started under (`docs/LEGACY-STATE.md`) |
+| On a branch `<prefix>/<ID>-<short-name>` whose `daw/tickets/<ID>/state.json` exists, and not closed | that file |
+| In CLASSIFY (no ID or branch yet) | `.daw-sessions/classify.json`, local and ignored |
+| Anything else | **no state file: IDLE** |
+
+- **`transition.py --write` is the only writer.** The pre hook refuses any edit inside
+  `daw/tickets/` — Write, Edit, or a shell redirect — as it refused hand edits of the state file.
+- **Leaving CLASSIFY** (`--branch-name <short-name>` is required, 2–4 kebab-case words): the helper
+  fetches `origin/<default>`, creates `<prefix>/<ID>-<short-name>` from it (or checks it out if it
+  exists), writes `daw/tickets/<ID>/state.json`, removes the CLASSIFY file and commits. Every tier
+  gets its branch and folder; FREE's prefix is `free/`.
+- **Each step is a commit** of `daw/tickets/<ID>/` and nothing else:
+  `🔧 chore(daw): <from> → <to> (<ID>)`, signed or not as the repository's git config says, with the
+  repository's own git hooks. If signing would need a prompt that cannot be shown, the step stops
+  with that reason before anything is written; if the commit fails, the state is restored and the
+  reason named. DAW never turns signing off.
+- **Each commit is pushed** to origin's ticket branch, never forced. A push origin rejects (another
+  session or machine moved the branch) stops the step with the reason: the commit is undone, the
+  folder is what it was, and nothing is retried. A repository with no `origin` keeps its commits
+  local and says so.
+- **From the claim of the `pr` gate on, DAW stops committing**, so its bookkeeping never moves the
+  head CI and the reviewers saw. The closing records stay in the working tree and the local
+  journal. The one exception is the closeout freeing its owner: when the ticket has one, it commits the
+  committed state with `owner` null, and nothing else, and pushes it.
+- **Who works the ticket: `owner`.** `{who, session, host, pid, pid_started, taken_at}` or null,
+  only in `state.json`, and only the copy on origin counts. `daw.py take <ID> --session <id>` writes
+  it (the session start prints the id), commits and pushes it, and starts the heartbeat:
+  `refs/daw/heartbeat/<ID>` on origin moves every `tickets.heartbeat-minutes`. Two takers at once:
+  one push lands, the other is told who has it. `daw.py release <ID> --session <S>`, a pause and the closeout set
+  `owner` to null, push it and delete the heartbeat ref. While a ticket has an owner, the hooks
+  refuse `transition.py --write` and `daw.py release` (or the closeout) by any other session, naming the owner, the
+  last heartbeat and the remedies: wait, ask the owner, or `daw.py take --orphan <ID>` once it is
+  orphaned. A ticket nobody owns moves as before.
+- **Orphans.** A reservation is orphaned when its heartbeat is older than `tickets.lease-minutes`
+  plus `tickets.clock-tolerance-minutes` by the taker's clock, or, on the owner's own host, when its
+  session's process is gone or its pid names another process. `daw.py take --orphan <ID>` takes it
+  over: it commits what its worktree of the ticket left as a checkpoint
+  (`chore(daw): checkpoint of <ID> left by <session>`) and records an `attempt` in the journal. On
+  the owner's own host a dead process is taken over without `--orphan`.
+- **The agent's commits may carry the folder as DAW left it** (`git add -A` is fine): the commit gate
+  does not count it as the agent's work, and refuses a staged copy that differs from DAW's.
+- **Pause and resume.** A pause commits the folder and checks out the default branch; the state stays
+  on the ticket's branch. `transition.py --resume <ID> --write` checks the branch out and appends the
+  `resume:` entry. `.daw-paused/` is used only for legacy tickets.
+- **The history is the ticket's own**, compared with the journal entries that carry its `ticket`.
+- **The schema** is `.daw/state.schema.json`. A file that breaks it is corrupt state.
+- **After closing**, a branch whose ticket closed (its file, or the local journal, says so)
+  resolves to IDLE; the checkout is never moved by the closing.
+
+---
+
+## `daw/tickets/<ID>/state.json` Schema
 
 ```json
 {
@@ -22,6 +80,7 @@ version: 2.7.0
   "gates": {},
   "block": "string | null",
   "discovery": "object | null",
+  "config": "object | null",
   "history": []
 }
 ```
@@ -32,13 +91,14 @@ version: 2.7.0
 |-------|------|--------------|-------------|
 | `tier` | `string \| null` | `"QUICK-FIX"`, `"FIX"`, `"FEATURE"`, `"DISCOVERY"`, `"FREE"`, `null` | Tier of the current work. `null` in IDLE. |
 | `phase` | `string` | `"IDLE"`, `"CLASSIFY"`, `"DEFINE"`, `"PLAN"`, `"CODE"`, `"VERIFY"`, `"CLOSEOUT"`, `"DISCOVERY"`, `"FREE"` | Current phase of the state machine. |
-| `ticket` | `string \| null` | Tracker ID (e.g. `"PROJ-123"`) or internal (e.g. `"FIX-001"`, `"FEAT-001"`, `"DISC-001"`) | The ticket identifier. `null` in IDLE. |
+| `ticket` | `string \| null` | An ID with a ticket record on the registry branch `daw/tickets` (e.g. `"FIX-001"`, `"FEAT-001"`, `"DISC-001"`, `"FEAT-123"`), given by `daw new` (`docs/TICKET-RECORDS.md`) | The ticket identifier. Leaving CLASSIFY with an ID that has no record is refused; a ticket already past CLASSIFY keeps its ID. `null` in IDLE. |
 | `title` | `string \| null` | Free text | Descriptive title of the ticket. `null` in IDLE. |
-| `tracker` | `string \| null` | The tracker's ID | Set when the ticket comes from a tracker. `null` when the ID is internal. |
+| `tracker` | `string \| null` | The tracker's ID (e.g. `"PROJ-123"`) | Set when the work also has a tracker ticket. A tracker's ID is never the `ticket`. `null` when there is none. |
 | `autonomy` | `string \| null` | `"assisted"`, `"minimal"`, `null` | How much of the pipeline runs without being asked. Set in CLASSIFY, alongside the tier. **Absent or `null` means `assisted`** — a state written before this field existed is not a state that opted into anything. |
 | `gates` | `object` | `{"spec": true, …}` | The gates earned in the current phase. A transition reads them; it never trusts a promise. |
 | `block` | `string \| null` | Free text | Which block of the spec is being implemented (CODE phase). |
 | `discovery` | `object \| null` | Free object | DISCOVERY's working notes. |
+| `config` | `object \| null` | `{"workspace_sha": "<sha> \| null", "digest": "<sha256>"}` | The config this ticket recorded when it left CLASSIFY, written by `transition.py` with `.daw-sessions/config-<ticket>.json` (the workspace's commit and the digest of the organization and repository files). Every reader of `.daw/config.yml` reads that record for the rest of the ticket; it cannot change after CLASSIFY, an edited record is refused as tampered, and it is `null` in IDLE. Never write it by hand. |
 | `history` | `array` | Append-only | One entry per transition — plus claim events (`from == to`, `action: "claim: <gates>"`) recording gates earned in phase: `{timestamp, from, to, action, ticket, tier}`. Entries are **only ever appended at the end** — editing or reordering one invalidates the whole chain. |
 
 ### The history entry
@@ -145,6 +205,20 @@ says so here rather than reading as coverage. In both modes what waits at the fa
 the corrected artifact re-earning the gate the edge just cleared, from a banner that says where it
 came back from — an approval
 that does not know it is a re-approval is the same rubber stamp one document later.
+
+**An `ask:` that has to wait is parked (#109).** When the question cannot be answered in this
+turn (nobody is there, or the run is headless), record it with
+`python3 .daw/scripts/daw.py park <ID> --go-back`: the proposal becomes the ticket's `parked:
+go-back` with its digest in the journal, and every forward transition waits. Whoever may approve
+it runs `daw.py unpark <ID> --approve` in their own terminal; the go-back gate then takes that
+exact proposal (an approval of one question never passes another), as it takes the turn's seal.
+**`daw unpark` is a person's command, never yours:** the hook refuses it in the agent's shell,
+because an approval the agent could give itself is no approval. Say what is parked, and end the
+turn.
+
+**`parked` is written by `daw park` and `daw unpark` alone.** A write of the state that clears,
+sets or changes it is refused, in-phase or not: the answer has to be journaled. A pause keeps it
+(the resume waits for the unpark); only the closeout and an abandon clear it.
 
 **A claim is an event.** `--claim` appends its own history entry — `from == to`, `action:
 "claim: <gates>"` — so the audit trail records where every gate was (re-)earned, and after a

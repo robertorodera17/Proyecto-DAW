@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """daw-test, the mechanical half — run by the skill, never re-derived.
 
-**What this attests, and what it cannot.** DAW does not run your suite. It does
-not know whether this is pytest or jest or a monorepo with five runners, in what
-directory, with which environment — and being wrong about that in somebody else's
-repository is the failure `docs/RATIONALE.md` decision 2 refuses. The numbers in
-the report are the model's account of a run it did.
+**What this attests, and what it cannot.** This script runs nothing. Since #114
+DAW runs the project's tests itself through the command the project declares
+(`tests.local`, `daw_tests.py`: `daw test red|green <block>`), and those receipts
+are what the pre hook and F-VER-07 read. This one attests the model's REPORT of
+its run: the counts and the failures named stay the model's account, and so does
+coverage unless `tests.coverage` is set, when F-TEST-04 reads the figures
+`daw test green` measured from the coverage report (#155, `daw_coverage.py`).
+Nothing here runs a suite, because guessing a runner, a directory or an environment in somebody else's
+repository is the failure `docs/RATIONALE.md` decision 2 refuses.
 
 What stops being optional is the account itself: which runner, the exact command,
 how many tests ran and how many passed, every failure named, coverage stated as
@@ -66,13 +70,29 @@ def _repo_relative(path):
 
 
 
+def _measured(report):
+    """The coverage `daw test green` measured (#155) for the ticket in progress,
+    or None. Only reads; never runs anything."""
+    try:
+        import daw_coverage  # same directory
+        root = daw_receipt.repo_root(report)
+        return daw_coverage.measured(root, daw_coverage.daw_tests.current_ticket(root))
+    except Exception:                                         # noqa: BLE001
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("report")
     ap.add_argument("--tier", default="FEATURE", choices=daw_receipt.TIERS)
+    ap.add_argument("--check", action="store_true",
+                    help="run the same rules and print the same table and the receipt it would "
+                         "write, writing nothing (no receipt, no journal line, no report): "
+                         "what `daw verify` runs")
     ap.add_argument("--floor", type=float, default=80.0,
                     help="coverage floor when the report does not quote its own")
     args = ap.parse_args()
+    daw_receipt.CHECK = args.check
 
     try:
         text = open(args.report, encoding="utf-8").read()
@@ -186,17 +206,33 @@ def main():
     # table writes the metric name alone: `| Line | 100% |` is the shape every
     # coverage tool prints and the shape a first draft copies. Rejecting it read
     # as "coverage missing", which is not what was wrong with the document.
-    line = _number(text, "Line coverage", "Cobertura de l[ií]neas", "Lines", "Line")
-    branch = _number(text, "Branch coverage", "Cobertura de ramas", "Branches", "Branch")
-    func = _number(text, "Function coverage", "Cobertura de funciones", "Functions", "Function")
-    have = [(n, v) for n, v in (("line", line), ("branch", branch), ("function", func))]
+    #
+    # Since #155, when `tests.coverage` is set and `daw test green` measured it,
+    # the measured figures replace the report's, and a figure the format does
+    # not carry (Cobertura's functions) is not asked for: it is not measured.
+    measured = _measured(args.report)
+    if measured:
+        line, branch, func = measured["line"], measured["branch"], measured["function"]
+        unmeasured = [n for n in ("line", "branch", "function") if measured[n] is None]
+        whose = "measured from the coverage report"
+    else:
+        line = _number(text, "Line coverage", "Cobertura de l[ií]neas", "Lines", "Line")
+        branch = _number(text, "Branch coverage", "Cobertura de ramas", "Branches", "Branch")
+        func = _number(text, "Function coverage", "Cobertura de funciones", "Functions",
+                       "Function")
+        unmeasured = []
+        whose = "stated (reported by the model, not measured)"
+    have = [(n, v) for n, v in (("line", line), ("branch", branch), ("function", func))
+            if n not in unmeasured]
     absent = [n for n, v in have if v is None]
     if absent:
         fail("F-TEST-04", "coverage missing for: " + ", ".join(absent)
                           + ". Three numbers, because one of them hides the other two")
     else:
-        ok("F-TEST-04", f"coverage stated: line {line:.0f}%, branch {branch:.0f}%, "
-                        f"function {func:.0f}%")
+        ok("F-TEST-04", "coverage %s: %s%s" % (
+            whose, ", ".join("%s %.0f%%" % (n, v) for n, v in have),
+            "".join("; %s not measured (the report does not carry it)" % n
+                    for n in unmeasured)))
 
     floor_raw = _field(text, "Coverage floor", "Piso de cobertura", "Floor")
     floor_m = re.search(r"(\d+(?:\.\d+)?)", floor_raw)
@@ -305,25 +341,28 @@ def main():
     passed_rows = sum(1 for r in rows if r.strip().startswith("✅"))
     print(f"Total: {passed_rows} passed, {fails} failed, {warns} warnings")
     print(f"Result: {verdict}")
-    print("Scope: DAW does NOT run your suite. This checks the REPORT of the run you did — the "
-          "runner and command\n       named, the counts adding up, failures identified, three "
-          "coverage numbers against a quoted floor,\n       skips explained. The numbers remain "
-          "your model's account. A complete report can still be a false one.")
+    print("Scope: this checks the REPORT of the run — the runner and command named, the counts "
+          "adding up,\n       failures identified, three coverage numbers against a quoted "
+          "floor, skips explained.\n       DAW's own runs are `daw test red|green` (#114); "
+          "coverage is %s.\n       A complete report can still be a false one." % (
+              "measured from the coverage report `daw test green` read (#155)" if measured
+              else "the model's report, not measured (no `tests.coverage`, or no measured run)"))
 
-    try:
-        report_path = re.sub(r"\.md$", "", os.path.abspath(args.report)) + ".validation.md"
-        with open(report_path, "w", encoding="utf-8") as fh:
-            fh.write("```\n" + "\n".join(report) + "\n"
-                     + f"Total: {passed_rows} passed, {fails} failed, {warns} warnings\n"
-                     + f"Result: {verdict}\n```\n")
-        print(f"Report: {_repo_relative(report_path)}")
-    except OSError:
-        pass
+    if not args.check:
+        try:
+            report_path = re.sub(r"\.md$", "", os.path.abspath(args.report)) + ".validation.md"
+            with open(report_path, "w", encoding="utf-8") as fh:
+                fh.write("```\n" + "\n".join(report) + "\n"
+                         + f"Total: {passed_rows} passed, {fails} failed, {warns} warnings\n"
+                         + f"Result: {verdict}\n```\n")
+            print(f"Report: {_repo_relative(report_path)}")
+        except OSError:
+            pass
 
     if fails == 0:
         # One writer for all six receipts, so the rule cannot drift six ways —
         # and so that writing one is RECORDED in the journal the gate reads.
-        print("Receipt: .daw-sessions/" + daw_receipt.write(args.report, "tests", text, args.tier))
+        print(daw_receipt.receipt_line(args.report, "tests", text, args.tier))
 
     print("Show the user this table IN FULL — every rule ID, every ✅ / ⚠️ / ❌ — "
           "and the Report line above it.\n"
